@@ -20,14 +20,23 @@ Summary:
                              partial-eclipse stars with a spectroscopic q
                              (Audits/contact_q_validation.csv; F = 1.59 on
                              9 Nov 2026, 17 stars). Some partial stars miss by
-                             a factor > 2.5, so F is a 68 % level, not a bound.
+                             a factor > 2.5, so F is an empirically calibrated
+                             NOMINAL 68 % range: not a bound, and not an
+                             established 1-sigma interval (Entry 234: leave-one-
+                             out coverage 12/17; bootstrap F 1.48-2.54 at 16-84 %).
       Complete vs partial: sphere approximation with Eggleton (1983) lobe radii,
-      complete if cos i <= r1 - r2 (i at the adopted q); approximate near 0.
+      complete if cos i <= r1 - r2 with r1 the LARGER lobe radius, i.e.
+      |r1 - r2| (i at the adopted q); approximate near 0.
 
     The formal q-search interval (scaled delta chi2 <= 4; far too narrow,
     Entry 92) is reported alongside for reference.
 
     incl_sys_q / fillout_sys_q = the larger |change| at the two ends.
+    Signed per-end shifts (user decision 26 Nov 2026, Entry 203): incl_sys_q_lo/_hi,
+    fillout_sys_q_lo/_hi, T2_sys_q_lo/_hi = the change at q_lo and at q_hi against the adopted
+    q, with its sign (direct fits where they exist, else the scan; T2 only from direct fits; a
+    one-sided star leaves its dropped end blank). Readers quote the q term as the range
+    min(lo, hi, 0)..max(lo, hi, 0); the symmetric columns stay for one-number readers.
 
     CAVEATS: the curve comes from single Nelder-Mead fits (mesh noise; Entry 93)
     with no third light; for stars whose q-search sat in a wrong basin (TZ Boo,
@@ -138,6 +147,110 @@ def local_fit(qs, ys, qa, need=0.0, bracket=None):
     return f, int(m.sum()), rms
 
 
+def apply_direct_terms(out: list) -> None:
+    """Direct fits at a range end replace the q-search scan there (decisions 1 and 7, Entry 183).
+
+    Audits/q_direct_terms.csv lists, per star and range end (q in the model convention), the shift of
+    i, f and T2 measured by a fit at that q against a reference fit at the adopted q. The scan's single
+    Nelder-Mead fits hop between fill-out families and gave the wrong size and sign (FP Boo, Y Sex,
+    Entries 179-180). An end without a direct fit keeps the scan's value. Adds T2_sys_q (direct only)."""
+    path = os.path.join(AUDIT_DIR, "q_direct_terms.csv")
+    direct = {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for r in csv.DictReader(handle):
+                direct.setdefault(r["star"], []).append(r)
+    except OSError:
+        pass
+    def shift(v, v0):
+        return v - v0 if not (math.isnan(v) or math.isnan(v0)) else float("nan")
+
+    def put_signed(row, sg):
+        """Signed per-end columns (Entry 203), appended after q_term_src."""
+        for name, digits in (("incl", 2), ("fillout", 3), ("T2", 1)):
+            for side in ("lo", "hi"):
+                v = sg[name][side]
+                row[f"{name}_sys_q_{side}"] = "" if math.isnan(v) else round(v, digits)
+
+    for row in out:
+        row["T2_sys_q"] = ""
+        row["q_term_src"] = "scan"
+        sg = {"incl": {s: shift(row[f"incl_{s}"], row["incl_at_q"]) for s in ("lo", "hi")},
+              "fillout": {s: shift(row[f"fillout_{s}"], row["fillout_at_q"]) for s in ("lo", "hi")},
+              "T2": {"lo": float("nan"), "hi": float("nan")}}
+        ends = direct.get(row["star"])
+        if not ends:
+            put_signed(row, sg)
+            continue
+        i0, f0 = row["incl_at_q"], row["fillout_at_q"]
+        di = {"lo": abs(row["incl_lo"] - i0) if not math.isnan(row["incl_lo"]) else float("nan"),
+              "hi": abs(row["incl_hi"] - i0) if not math.isnan(row["incl_hi"]) else float("nan")}
+        df = {"lo": abs(row["fillout_lo"] - f0) if not math.isnan(row["fillout_lo"]) else float("nan"),
+              "hi": abs(row["fillout_hi"] - f0) if not math.isnan(row["fillout_hi"]) else float("nan")}
+        dt, used = {}, []
+        # S1+ (Entry 238, user 5 Dec 2026): besides the range ends, rows at q INSIDE the range (interior fits,
+        # co-best solutions) join the side of the adopted q they lie on, and each side keeps, per quantity, the
+        # signed shift of largest size among its fits. A side switches to direct values only if its END has a
+        # direct fit. Rows flagged i_at_bound mark a boundary-limited inclination.
+        by_side = {"lo": [], "hi": []}
+        has_end = {"lo": False, "hi": False}
+        bound = []
+        for e in ends:
+            qe = float(e["q_model_end"])
+            side = min(("lo", "hi"), key=lambda s: abs(math.log(qe / row["q_" + s])))
+            is_end = abs(math.log(qe / row["q_" + side])) <= 0.01
+            if not is_end:
+                if not (row["q_lo"] * 0.99 < qe < row["q_hi"] * 1.01):
+                    print(f"  [direct] {row['star']}: q {qe} is outside the range ({row['q_lo']}-{row['q_hi']}); ignored")
+                    continue
+                side = "lo" if qe < row["q_adopted"] else "hi"
+            has_end[side] = has_end[side] or is_end
+            by_side[side].append(e)
+            if (e.get("flag") or "").strip() == "i_at_bound":
+                bound.append(f"q {qe}")
+        n_int = 0
+        for side in ("lo", "hi"):
+            L = by_side[side]
+            if not L:
+                continue
+            if not has_end[side]:
+                print(f"  [direct] {row['star']}: {side} side has interior fits but no end fit; scan kept there")
+                continue
+            for key, name in (("incl_shift", "incl"), ("fillout_shift", "fillout"), ("T2_shift", "T2")):
+                vals = [float(e[key]) for e in L]
+                pick = max(vals, key=abs)
+                opp = [v for v in vals if v * pick < 0]
+                if opp:
+                    print(f"  [direct] {row['star']} {side} {name}: opposite-sign shift {max(opp, key=abs):+g} "
+                          f"not represented (kept {pick:+g})")
+                sg[name][side] = pick
+            di[side], df[side] = abs(sg["incl"][side]), abs(sg["fillout"][side])
+            dt[side] = abs(sg["T2"][side])
+            n_int += sum(1 for e in L if abs(math.log(float(e["q_model_end"]) / row["q_" + side])) > 0.01)
+            used.append(f"{side} q {row['q_' + side]} direct")
+        if n_int:
+            used.append(f"{n_int} interior fit(s) (S1+)")
+        if bound:
+            used.append("i boundary-limited at " + ", ".join(bound))
+        if not used:
+            put_signed(row, sg)
+            continue
+        one_sided = any((e.get("one_sided") or "").strip().lower() == "yes" for e in ends)
+        if one_sided:         # the other end is not used (HI Pup: the light curve excludes it; Entry 184)
+            di = {s: v for s, v in di.items() if s in dt}
+            df = {s: v for s, v in df.items() if s in dt}
+            for name in sg:
+                for s in ("lo", "hi"):
+                    if s not in dt:
+                        sg[name][s] = float("nan")
+        row["incl_sys_q"] = round(float(np.nanmax(list(di.values()))), 2)
+        row["fillout_sys_q"] = round(float(np.nanmax(list(df.values()))), 3)
+        row["T2_sys_q"] = round(max(dt.values()), 1)
+        row["q_term_src"] = "; ".join(used) + ("; one-sided (other end not used)" if one_sided
+                                               else ("; other end scan" if len(dt) < 2 else ""))
+        put_signed(row, sg)
+
+
 def main() -> int:
     catalogue = sys.argv[1] if len(sys.argv) > 1 else os.path.join(paths.TARGETS_DIR, "phaseF_queue.csv")
     with open(catalogue, encoding="utf-8") as handle:
@@ -205,6 +318,7 @@ def main() -> int:
                     "nearest_grid_dlnq": round(gap, 3), "n_points_fit": n_pts,
                     "incl_scatter_about_fit": round(rms_i, 2), "fillout_scatter_about_fit": round(rms_f, 3),
                     "eclipse": eclipse, "totality_margin": round(margin, 3)})
+    apply_direct_terms(out)
     path = os.path.join(AUDIT_DIR, "q_systematics.csv")
     with open(path, "w", newline="", encoding="utf-8") as handle:
         w = csv.DictWriter(handle, fieldnames=list(out[0].keys()))

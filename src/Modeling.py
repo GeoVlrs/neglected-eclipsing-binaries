@@ -286,7 +286,7 @@ GAIA_TEFF_OVERRIDE_K: dict[str, float] = {
     # ── Batch 7 ──────────────────────────────────────────────────────────────
     "PX Car":    7820.0,   # MSC T2 ~ 6367  (A-type)
     "V921 Her":  8200.0,   # A5 (SIMBAD) — MSC 7583 was grid-ceiling-pinned; SP-based Teff
-    "SU Cep":    6898.0,   # MSC T2 ~ 6924
+    "SU Cep":    11678.0,  # Gaia ESP-HS; B8 (SIMBAD D, via Wood et al. 1980). Was MSC 6898 (interval to the 8000 K ceiling): colour and luminosity exclude it. Exception to the T1 rule (Entries 185-186)
     "V2287 Cyg": 6359.0,   # MSC T2 ~ 6552
     "GK Cep":    8621.0,   # GSP-Phot (MSC ceiling-pinned 7600) — hot A-type
     "WZ Cyg":    6896.0,   # MSC T2 ~ 5786  (crowded field)
@@ -316,7 +316,7 @@ GAIA_TEFF_OVERRIDE_K: dict[str, float] = {
 from morphology import (                                    # noqa: E402
     CONTACT, DETACHED, SEMIDETACHED, MORPHOLOGY_OVERRIDE,
     is_contact_morphology, resolve_morphology, resolve_morphology_kind,
-    read_q_adopted,
+    read_q_adopted, semidetached_filler,
 )
 
 
@@ -850,12 +850,15 @@ for target in target_list:
         bundle.set_value("requiv@primary",   0.8)
         bundle.set_value("requiv@secondary", 0.6)
         if morphology_kind == SEMIDETACHED:
-            # The secondary fills its Roche lobe: PHOEBE's 'semidetached'
-            # constraint sets requiv@secondary = requiv_max@secondary at every q,
-            # so r₂ is no longer a free parameter (Script 05 fits q, i, T₂, r₁).
-            bundle.add_constraint("semidetached", "secondary")
-            print(f"  [5G] Semi-detached: requiv@secondary constrained to its Roche lobe "
-                  f"({bundle.get_value('requiv', component='secondary', context='component'):.3f} R⊙ "
+            # One star fills its Roche lobe: PHOEBE's 'semidetached' constraint sets
+            # its requiv = requiv_max at every q, so that radius is no longer free.
+            # By default the secondary fills (Script 05 fits q, i, T₂, r₁); for the
+            # stars in morphology.SEMIDETACHED_FILLER the hotter primary fills
+            # (Script 05 fits q, i, T₂, r₂; Entry 186).
+            filler = semidetached_filler(star_name)
+            bundle.add_constraint("semidetached", filler)
+            print(f"  [5G] Semi-detached: requiv@{filler} constrained to its Roche lobe "
+                  f"({bundle.get_value('requiv', component=filler, context='component'):.3f} R⊙ "
                   f"at q={init_params['q_init']:.2f}).")
 
     # ── 5H: DYNAMIC RADIATIVE PHYSICS ─────────────────────────────────────────

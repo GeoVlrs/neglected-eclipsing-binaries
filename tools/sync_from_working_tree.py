@@ -57,12 +57,27 @@ SCRIPTS: list[tuple[Path, Path]] = [
     (CODE / "05Optimization.py",       REPO / "src" / "Optimization.py"),
     (CODE / "06Visualization.py",      REPO / "src" / "Visualization.py"),
     (CODE / "GenerateThesisTables.py", REPO / "src" / "GenerateThesisTables.py"),
+    # Runtime prediction for stage 05: calibrate on the machine, predict before 05, update from the logs
+    # (29 Nov 2026). Reads paths.py and runstats' Runs/run_stats records only.
+    (CODE / "predict_runtime.py",      REPO / "src" / "predict_runtime.py"),
     # Standalone illustration utilities, not numbered pipeline stages.
     (CODE / "SchematicRocheGeometry.py", REPO / "src" / "SchematicRocheGeometry.py"),
     (CODE / "SchematicRocheEquipotentials.py", REPO / "src" / "SchematicRocheEquipotentials.py"),
+    # The operating manual (HOW_TO.md) is copied through REDACTED below: unpublished
+    # test-fit values are removed from the published copy (5 Dec 2026).
+]
+
+# Files copied with unpublished values removed. Each (old, new) pair MUST match
+# exactly once, or the sync stops: a changed sentence must not leak its values.
+# Line endings are kept as in the working tree.
+REDACTED: list[tuple[Path, Path, list[tuple[str, str]]]] = [
     # The operating manual. Written with working-tree names; its section 9 maps them
-    # to the published layout, so it is copied unchanged.
-    (CODE / "HOW_TO.md",               REPO / "HOW_TO.md"),
+    # to the published layout. Test-fit results stay private until publication.
+    (CODE / "HOW_TO.md", REPO / "HOW_TO.md", [
+        (" (RT Hyi q 3.5009, chi2 x9.3; RZ UMi q 2.59, chi2 x8.9, i pinned at 89.7)", ""),
+        (" (core x14.8 against its photometric minimum)", ""),
+        ("; IV Dra T2 +4.6 K is the only one outside the envelope", ""),
+    ]),
 ]
 
 # Files whose text names a working-tree script that is RENAMED on publication. They
@@ -138,6 +153,28 @@ def _copy_translated(src: Path, dst: Path, substitutions: list[tuple[str, str]])
     print(f"  {src.name}  ->  {dst.relative_to(REPO)}  [translated: {subs}]")
 
 
+def _copy_redacted(src: Path, dst: Path, removals: list[tuple[str, str]]) -> None:
+    """Copy a text file with each (old, new) replaced; every old must occur exactly once."""
+    if _is_private(src):
+        print(f"  REFUSED (private): {src.name}")
+        return
+    if not src.exists():
+        raise SystemExit(f"  MISSING redacted source: {src} (sync stopped)")
+    with open(src, encoding="utf-8", newline="") as fh:
+        text = fh.read()
+    for old, new in removals:
+        n = text.count(old)
+        if n != 1:
+            raise SystemExit(f"  REDACTION FAILED in {src.name}: {n} matches for {old!r} (sync stopped; "
+                             "update REDACTED to the new wording)")
+        text = text.replace(old, new)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with open(dst, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+    shutil.copystat(src, dst)
+    print(f"  {src.name}  ->  {dst.relative_to(REPO)}  [redacted: {len(removals)} passages]")
+
+
 def main() -> int:
     print(f"Syncing working tree -> repo\n  CODE: {CODE}\n  REPO: {REPO}\n")
     print("Scripts:")
@@ -145,6 +182,8 @@ def main() -> int:
         _copy(src, dst)
     for src, dst, subs in TRANSLATED:
         _copy_translated(src, dst, subs)
+    for src, dst, removals in REDACTED:
+        _copy_redacted(src, dst, removals)
     for src_dir, pattern, dst_dir in GLOBS:
         print(f"\n{src_dir.name}/{pattern}:")
         for src in sorted(src_dir.glob(pattern)):

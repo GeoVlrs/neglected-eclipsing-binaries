@@ -345,6 +345,13 @@ FREE_PARAMS_SEMIDETACHED: dict[str, tuple[float, float, str]] = {
 }
 FREE_PARAMS_SEMIDETACHED["q@binary"] = (0.1, Q_MAX_SEMIDETACHED,
                                         "Mass ratio m₂/m₁ (q > 1: lobe-filler more massive)")
+# The same with the hotter PRIMARY at its lobe (morphology.SEMIDETACHED_FILLER, Entry 186):
+# r₁ is held by the constraint and r₂ is free.
+FREE_PARAMS_SEMIDETACHED_PRIMARY: dict[str, tuple[float, float, str]] = {
+    k: v for k, v in FREE_PARAMS_DETACHED.items() if k != "requiv@primary"
+}
+FREE_PARAMS_SEMIDETACHED_PRIMARY["q@binary"] = (0.1, Q_MAX_SEMIDETACHED,
+                                                "Mass ratio m₂/m₁ (q < 1: lobe-filler more massive)")
 
 
 # =============================================================================
@@ -359,6 +366,7 @@ from morphology import (                                    # noqa: E402
     CONTACT, DETACHED, SEMIDETACHED, MORPHOLOGY_OVERRIDE,
     is_contact_morphology, resolve_morphology, resolve_morphology_kind, morphology_source,
     CONTACT_FILLOUT_CEIL, read_q_adopted, read_third_light, read_star_priors,
+    read_star_prior_modes, semidetached_filler, nm_start_from_fit,
 )
 
 # Early warning (Entry 85): preflight, post-NM and per-chunk checks that PARK a
@@ -368,10 +376,21 @@ import gravdark                                             # noqa: E402
 HEALTH_CSV = os.path.join(runstats.RUN_STATS_DIR, "05Optimization_health.csv")
 
 
-def free_params_for(kind: str) -> dict:
-    """Copy of the free-parameter set for a morphology kind."""
+def free_params_for(kind: str, filler: str = "secondary") -> dict:
+    """Copy of the free-parameter set for a morphology kind. `filler` (semi-detached
+    only) is the lobe-filling star, read from the bundle (earlywarn.semidetached_filler)."""
+    if kind == SEMIDETACHED and filler == "primary":
+        return FREE_PARAMS_SEMIDETACHED_PRIMARY.copy()
     return {CONTACT: FREE_PARAMS_CONTACT, DETACHED: FREE_PARAMS_DETACHED,
             SEMIDETACHED: FREE_PARAMS_SEMIDETACHED}[kind].copy()
+
+
+def lobe_filler_of(bundle: object, kind: str) -> str:
+    """The lobe-filling star of a semi-detached bundle ('secondary' unless the bundle's
+    constraint sits on the primary); 'secondary' for the other kinds (unused there)."""
+    if kind != SEMIDETACHED:
+        return "secondary"
+    return earlywarn.semidetached_filler(bundle) or "secondary"
 
 
 def adaptive_burn_in(chains_steps_first: np.ndarray) -> int:
@@ -942,27 +961,36 @@ def read_failed_models(bundle: object, solution: str = "best_solution") -> tuple
         return "", f"unavailable: {failed_error}"[:120]
 
 
-def apply_star_priors(star_name: str, free_params: dict, bundle: object = None) -> list:
+def apply_star_priors(star_name: str, free_params: dict, bundle: object = None,
+                      only: Optional[tuple] = None) -> list:
     """
-    Narrow free-parameter bounds to Targets/star_priors.csv for this star (the
-    intersection, never a widening). The priors, Nelder-Mead, the starts and the
-    emcee ball all read free_params, so this one change bounds all of them. With a
-    bundle, a seed outside the new bounds is moved inside. Returns the twigs
-    changed (Entry 106).
+    Bound free parameters by Targets/star_priors.csv for this star. Mode "narrow"
+    (default): the intersection with the default prior, never a widening (Entry 106).
+    Mode "set" (column `mode`, Entry 183): the row's bounds replace the default, also
+    outside it (GK Cep's q above the detached default of 1.0). The priors, Nelder-Mead,
+    the starts and the emcee ball all read free_params, so this one change bounds all
+    of them. With a bundle, a seed outside the new bounds is moved inside. `only`
+    limits the call to some twigs (q before the Roche-lobe caps). Returns the twigs
+    changed.
     """
     changed = []
+    modes = read_star_prior_modes(paths.TARGETS_DIR).get(star_name, {})
     for twig, (lo, hi, reason) in read_star_priors(paths.TARGETS_DIR).get(star_name, {}).items():
-        if twig not in free_params:
+        if twig not in free_params or (only is not None and twig not in only):
             continue
         old_lo, old_hi, desc = free_params[twig]
-        new_lo, new_hi = max(old_lo, lo), min(old_hi, hi)
+        if modes.get(twig) == "set":
+            new_lo, new_hi = lo, hi
+        else:
+            new_lo, new_hi = max(old_lo, lo), min(old_hi, hi)
         if new_hi <= new_lo:
             master_print(f"  [prior WARN] {twig}: star_priors.csv bounds [{lo}, {hi}] do not "
                          f"overlap [{old_lo}, {old_hi}]; ignored.")
             continue
         free_params[twig] = (new_lo, new_hi, desc)
         changed.append(twig)
-        master_print(f"  [prior] {star_name}: {twig} narrowed to [{new_lo:g}, {new_hi:g}] "
+        master_print(f"  [prior] {star_name}: {twig} "
+                     f"{'set' if modes.get(twig) == 'set' else 'narrowed'} to [{new_lo:g}, {new_hi:g}] "
                      f"(star_priors.csv: {reason[:90]})")
         if bundle is not None:
             try:
@@ -978,18 +1006,23 @@ def apply_star_priors(star_name: str, free_params: dict, bundle: object = None) 
 def derive_free_params_meta(
     star_name: str,
     variable_type: str,
+    bundle: object = None,
 ) -> tuple[dict, bool, int]:
     """
     Reconstruct the free-parameter set, morphology flag, and parameter count
-    without touching the bundle.
+    without changing the bundle.
 
     Used on the resume path, where the priors and solver already live inside the
     loaded checkpoint and only the membership/count metadata is needed downstream
-    (degrees of freedom, contact-vs-detached result extraction).
+    (degrees of freedom, contact-vs-detached result extraction). The checkpoint
+    bundle, when given, says which star of a semi-detached model fills its lobe;
+    without it, morphology.SEMIDETACHED_FILLER does (Entry 186).
     """
     kind = resolve_morphology_kind(star_name, variable_type)
     is_contact = kind == CONTACT
-    free_params = free_params_for(kind)
+    filler = (lobe_filler_of(bundle, kind) if bundle is not None
+              else (semidetached_filler(star_name) if kind == SEMIDETACHED else "secondary"))
+    free_params = free_params_for(kind, filler)
     if star_name == "BD And":
         free_params["l3_frac@lc01"] = (0.0, 0.20, "Third-light contamination fraction")
     _l3 = read_third_light(paths.TARGETS_DIR).get(star_name)
@@ -1105,9 +1138,20 @@ def apply_nm_start(bundle: object, kind: str, label: str, seeds: dict, sma: floa
     q = seeds["q@binary"]
     if label.startswith("bigP_q"):
         q = float(label.split("_q")[1])
+    if bounds and "q@binary" in bounds:       # a per-star q bound (Entry 183): keep the start inside it
+        q = min(max(q, bounds["q@binary"][0]), bounds["q@binary"][1])
     put("q@binary", q)
     put("teff@secondary", seeds["teff@secondary"])
     put("incl@binary", seeds["incl@binary"])
+    if kind == SEMIDETACHED and lobe_filler_of(bundle, kind) == "primary":
+        # The hotter primary fills its lobe (Entry 186): r₁ is held by the constraint
+        # and r₂ is the free radius. The starts mirror the usual ones: 'bigP*' put the
+        # free star at 0.9 of its lobe (SU Cep's sd1 test fits end at 0.95), 'prod' at
+        # the detached seed r₂ = 0.24 a.
+        lobe2 = float(bundle.get_value("requiv_max", component="secondary", context="component"))
+        r2 = 0.9 * lobe2 if label.startswith("bigP") else 0.24 * sma
+        put("requiv@secondary", min(r2, 0.95 * lobe2))
+        return
     lobe1 = float(bundle.get_value("requiv_max", component="primary", context="component"))
     r1 = 0.17 * sma
     if label.startswith("bigP"):
@@ -1181,17 +1225,19 @@ def probe_mesh_noise(bundle: object, free_params: dict, kind: str) -> tuple:
     sma = float(bundle.get_value("sma", component="binary", context="component"))
     if kind == CONTACT:
         third, half3 = "fillout_factor@contact_envelope", 0.002
-    else:
+    elif "requiv@primary" in free_params or kind != SEMIDETACHED:
         third, half3 = "requiv@primary", 0.002 * sma
+    else:                       # semi-detached, primary at its lobe (Entry 186): r₂ is free
+        third, half3 = "requiv@secondary", 0.002 * sma
     centre_chi2 = chi2_now()
     worst, failed = 0.0, (0 if np.isfinite(centre_chi2) else 1)
     for twig, half in (("incl@binary", 0.05), (third, half3)):
         centre = float(bundle.get_value(twig, context="component"))
         lo, hi = (free_params[twig][0], free_params[twig][1]) if twig in free_params \
             else (-np.inf, np.inf)
-        if twig == "requiv@primary":
+        if twig in ("requiv@primary", "requiv@secondary"):
             try:        # the prior's upper end is the largest lobe over q, not this q's
-                hi = min(hi, 0.999 * float(bundle.get_value("requiv_max", component="primary",
+                hi = min(hi, 0.999 * float(bundle.get_value("requiv_max", component=twig.split("@")[1],
                                                             context="component")))
             except Exception:
                 pass
@@ -1358,6 +1404,66 @@ def multistart_nelder_mead(bundle: object, free_params: dict, kind: str, star_na
     if mpi_rank == 0:
         earlywarn.health_event(HEALTH_CSV, run_tracker.run_id, star_name, "post-NM", "INFO",
                                "nm_start", f"{best_label} | {last_nm_start[1]}")
+
+
+def start_from_test_fit(bundle: object, free_params: dict, kind: str, star_name: str,
+                        path: str) -> None:
+    """
+    Replace the multi-start Nelder-Mead with a settled test fit (morphology.NM_START_FROM_FIT,
+    Entry 186): put the bundle at the fit's values, run the mesh check there, and record the
+    start as the winner. The fit must match the bundle (geometry, lobe filler, T1) and every
+    value must lie inside its prior; otherwise the star is parked with the reason.
+    """
+    import json
+    global last_nm_start
+
+    def refuse(detail: str) -> None:
+        raise earlywarn.StarParked("setup", [("fit_start_invalid", detail,
+                                              "check morphology.NM_START_FROM_FIT and the test fit")])
+
+    try:
+        with open(path, encoding="utf-8") as handle:
+            fit = json.load(handle)
+    except (OSError, ValueError) as error:
+        refuse(f"cannot read the test fit {path}: {error}")
+    filler = lobe_filler_of(bundle, kind)
+    want_geo = {CONTACT: "contact", DETACHED: "detached"}.get(
+        kind, "sd1" if filler == "primary" else "sd2")
+    if fit.get("geometry") != want_geo:
+        refuse(f"test fit geometry {fit.get('geometry')!r}, bundle needs {want_geo!r}")
+    t1 = float(bundle.get_value("teff@primary", context="component"))
+    if abs(float(fit.get("T1", float("nan"))) - t1) > 0.5:
+        refuse(f"test fit T1 {fit.get('T1')} K, bundle T1 {t1:.0f} K")
+    sma = float(bundle.get_value("sma", component="binary", context="component"))
+    source = {"q@binary": fit.get("q"), "incl@binary": fit.get("incl"),
+              "teff@secondary": fit.get("T2"),
+              "requiv@primary": None if fit.get("r1_a") is None else float(fit["r1_a"]) * sma,
+              "requiv@secondary": None if fit.get("r2_a") is None else float(fit["r2_a"]) * sma,
+              "fillout_factor@contact_envelope": fit.get("f")}
+    values = {}
+    for twig, (lo, hi, _desc) in free_params.items():
+        v = source.get(twig)
+        if v is None:
+            refuse(f"the test fit has no value for the free parameter {twig}")
+        v = float(v)
+        if not lo <= v <= hi:
+            refuse(f"{twig} = {v:.6g} from the test fit lies outside its prior [{lo:.6g}, {hi:.6g}]")
+        values[twig] = v
+    for twig in _NM_SET_ORDER:
+        if twig in values:
+            bundle.set_value(twig, context=["component", "dataset"], value=values[twig])
+    refresh_secondary_envelope(bundle, kind, quiet=True)
+    name = os.path.basename(path)
+    master_print(f"  [start] start-up optimizer SKIPPED (morphology.NM_START_FROM_FIT, Entry 186): "
+                 f"the chain starts from the settled test fit {name} (chi2 {fit.get('chi2', float('nan')):.2f} "
+                 f"at {fit.get('ntriangles') or 2000} triangles): "
+                 + ", ".join(f"{t} {v:.5g}" for t, v in values.items()))
+    mesh_noise_gate(bundle, free_params, kind, star_name)
+    refresh_secondary_envelope(bundle, kind)
+    last_nm_start = ("test_fit", name)
+    if mpi_rank == 0:
+        earlywarn.health_event(HEALTH_CSV, run_tracker.run_id, star_name, "post-NM", "INFO",
+                               "nm_start", f"test_fit | {name}")
 
 
 # Stars whose PARK findings were overridden with IGNORE_PARK in this run; their
@@ -1541,7 +1647,9 @@ def prepare_bundle_for_mcmc(
                  + earlywarn.preflight_bundle_checks(
                      bundle, _kind, earlywarn.read_ephem_period(paths.TIMING_DIR, _safe),
                      q_adopted=read_q_adopted(paths.QSEARCH_DIR, star_name),
-                     q_required=True))
+                     q_required=True,
+                     expected_filler=(semidetached_filler(star_name)
+                                      if _kind == SEMIDETACHED else None)))
     report_findings(star_name, "preflight", _findings, [])
     master_print(f"  [preflight] {'OK' if not _findings else f'{len(_findings)} finding(s)'}")
 
@@ -1555,8 +1663,11 @@ def prepare_bundle_for_mcmc(
         except Exception:
             pass  # constraint may already be inverted from Script 04
 
-    free_params = free_params_for(morphology_kind)
-    master_print(f"  [morphology] {morphology_kind} ({morphology_source(star_name)})")
+    lobe_filler = lobe_filler_of(bundle, morphology_kind)
+    free_params = free_params_for(morphology_kind, lobe_filler)
+    master_print(f"  [morphology] {morphology_kind} ({morphology_source(star_name)})"
+                 + (f"; the {lobe_filler} fills its Roche lobe"
+                    if morphology_kind == SEMIDETACHED else ""))
 
     # Apply a temperature prior anchored to T1 to prevent the secondary from
     # wandering into physically implausible regions during burn-in.
@@ -1598,6 +1709,11 @@ def prepare_bundle_for_mcmc(
 
     free_params["teff@secondary"] = (t2_lower, t2_upper, "Secondary Teff — thermally bounded prior")
     master_print(f"  [prior] T₂ ∈ [{t2_lower:.0f}, {t2_upper:.0f}] K  ({regime_note})")
+    # A per-star q bound must be in place before the Roche-lobe caps below, which read the
+    # q range (Entry 183: GK Cep's q is SET above the detached default; a cap computed at
+    # q <= 1.0 would be tighter than the secondary's true lobe). Applied again, with the
+    # other twigs, at the end of this function.
+    apply_star_priors(star_name, free_params, bundle, only=("q@binary",))
 
     # --- Roche-lobe-scaled requiv priors (detached systems; UNITS FIX) -------
     # CRITICAL: PHOEBE's requiv is in SOLAR RADII, not in units of the semi-major
@@ -1616,7 +1732,7 @@ def prepare_bundle_for_mcmc(
     # With single-band photometry the
     # absolute scale (sma) is degenerate, so sma is held fixed and these bounds
     # effectively constrain the fractional radii r = requiv / sma.
-    if "requiv@primary" in free_params:
+    if "requiv@primary" in free_params or "requiv@secondary" in free_params:
         q_seed       = bundle.get_value("q@binary",   context="component")
         sma          = bundle.get_value("sma@binary", context="component")  # R⊙
         # Caps at the LARGEST lobe the q prior allows (primary: lowest q; secondary:
@@ -1629,7 +1745,7 @@ def prepare_bundle_for_mcmc(
         rl_secondary = eggleton_roche_radius(q_hi)           # secondary lobe fraction
         for twig, rl in (("requiv@primary", rl_primary), ("requiv@secondary", rl_secondary)):
             if twig not in free_params:
-                continue                  # semi-detached: r2 is set by the lobe constraint
+                continue                  # semi-detached: the filler's r is set by the lobe constraint
             _, _, desc = free_params[twig]
             # NOTE: `sma` cancels out of the effective constraint — both bounds
             # carry a factor of sma and the physical quantity is r = requiv/sma,
@@ -1646,14 +1762,23 @@ def prepare_bundle_for_mcmc(
         # larger than the primary. A symmetric seed consistently fell into the
         # r₁-at-cap attractor (small secondary transiting giant primary → wrong basin).
         r1_seed = 0.17 * sma
-        bundle.set_value("requiv@primary",   r1_seed)
-        if "requiv@secondary" in free_params:
+        if "requiv@primary" not in free_params:
+            # Semi-detached with the hotter primary at its lobe (Entry 186): r₁ is held
+            # by the constraint (setting it would raise); r₂ takes the detached seed.
+            r2_seed = 0.24 * sma
+            bundle.set_value("requiv@secondary", r2_seed)
+            r1_lobe = bundle.get_value("requiv", component="primary", context="component")
+            master_print(f"  [seed] requiv@primary = {r1_lobe:.3f} R⊙ (= Roche lobe, constrained); "
+                         f"requiv@secondary = {r2_seed:.3f} R⊙ (r/a = 0.24)")
+        elif "requiv@secondary" in free_params:
+            bundle.set_value("requiv@primary",   r1_seed)
             r2_seed = 0.24 * sma
             bundle.set_value("requiv@secondary", r2_seed)
             master_print(f"  [seed] requiv@primary = {r1_seed:.3f} R⊙ (r/a = 0.17), "
                          f"requiv@secondary = {r2_seed:.3f} R⊙ (r/a = 0.24)  "
                          f"[r₂/r₁ = 1.41, total-eclipse NM seed]")
         else:
+            bundle.set_value("requiv@primary",   r1_seed)
             r2_lobe = bundle.get_value("requiv", component="secondary", context="component")
             master_print(f"  [seed] requiv@primary = {r1_seed:.3f} R⊙ (r/a = 0.17); "
                          f"requiv@secondary = {r2_lobe:.3f} R⊙ (= Roche lobe, constrained)")
@@ -1733,9 +1858,16 @@ def prepare_bundle_for_mcmc(
     # recovered its literature solution from a big-primary start (Entry 87).
     global last_nm_seconds, last_nm_start
     _nm_t0 = time.time()
-    master_print("\n  [Stage 1] Nelder-Mead multi-start pre-wash...")
     reset_mesh_info(bundle)
-    multistart_nelder_mead(bundle, free_params, morphology_kind, star_name)
+    _fit_start = nm_start_from_fit(star_name)
+    if _fit_start:
+        # Entry 186: the start-up optimizer cannot run for this star under MPI (PHOEBE's
+        # radiosity solver aborts the job); start from its settled single-process test fit.
+        master_print("\n  [Stage 1] start from a settled test fit (no Nelder-Mead)...")
+        start_from_test_fit(bundle, free_params, morphology_kind, star_name, _fit_start)
+    else:
+        master_print("\n  [Stage 1] Nelder-Mead multi-start pre-wash...")
+        multistart_nelder_mead(bundle, free_params, morphology_kind, star_name)
     last_nm_seconds = time.time() - _nm_t0
 
     # ── 5E-b: POST-NM GATE (Entry 85) ────────────────────────────────────────
@@ -1743,7 +1875,8 @@ def prepare_bundle_for_mcmc(
     # signature: the MCMC would sit against the lobe for days. Park it now, with
     # the NM values recorded so the decision needs no re-run. Railed values only warn.
     _parks, _warns, _nm_values = earlywarn.post_nm_assess(
-        bundle, {t: (lo, hi) for t, (lo, hi, _d) in free_params.items()}, morphology_kind)
+        bundle, {t: (lo, hi) for t, (lo, hi, _d) in free_params.items()}, morphology_kind,
+        filler=lobe_filler)
     report_findings(star_name, "post-NM", _parks, _warns, _nm_values)
     _lobe = ", ".join(f"{k.split('@')[1]} {v:.3f}" for k, v in _nm_values.items()
                       if k.startswith("requiv/requiv_max"))
@@ -2167,16 +2300,18 @@ for target_index, target in enumerate(target_list):
         # are skipped because that state is baked into the checkpoint.
         bundle = phoebe.load(mcmc_checkpoint)
         free_params, is_contact_binary, n_free_params = derive_free_params_meta(
-            star_name, variable_type,
+            star_name, variable_type, bundle,
         )
         # Preflight on resume (Entry 85): upstream staleness and geometry only; the
         # data and compute options were checked when this chain was started.
         _kind_now = resolve_morphology_kind(star_name, variable_type)
         _findings = (earlywarn.preflight_file_checks(safe_name, bundle_path,
                                                      paths.LIGHTCURVE_DIR, paths.TIMING_DIR)
-                     + [f for f in earlywarn.preflight_bundle_checks(bundle, _kind_now, None,
-                                                                     check_data=False)
-                        if f[0] == "morphology_mismatch"])
+                     + [f for f in earlywarn.preflight_bundle_checks(
+                            bundle, _kind_now, None, check_data=False,
+                            expected_filler=(semidetached_filler(star_name)
+                                             if _kind_now == SEMIDETACHED else None))
+                        if f[0] in ("morphology_mismatch", "lobe_filler_mismatch")])
         try:
             report_findings(star_name, "preflight", _findings, [])
         except earlywarn.StarParked as park:
@@ -2846,21 +2981,33 @@ for target_index, target in enumerate(target_list):
             except Exception:
                 _hdr = {}
             flags += _hdr.get("flags", [])
+            _filler = lobe_filler_of(bundle, morphology_kind)
+            if nm_start_from_fit(star_name):
+                # Entry 186: no start-up optimizer; the chain began at a settled test fit.
+                flags.append("nm_skipped_start_from_test_fit")
             if morphology_kind == SEMIDETACHED:
-                flags.append("r2_constrained_to_roche_lobe")
+                flags.append("r2_constrained_to_roche_lobe" if _filler == "secondary"
+                             else "r1_constrained_to_roche_lobe")
             # Entry 89 flags, from the adopted (median) bundle values.
             try:
-                if morphology_kind == SEMIDETACHED and float(
-                        bundle.get_value("q", component="binary", context="component")) > 1.0:
+                _q_med = float(bundle.get_value("q", component="binary", context="component"))
+                if morphology_kind == SEMIDETACHED and _filler == "secondary" and _q_med > 1.0:
                     # The lobe-filling secondary is the MORE massive star (allowed since
                     # the q prior was widened to 3): report it as such, not as an Algol.
                     flags.append("q_gt_1_lobe_filler_more_massive")
+                if morphology_kind == SEMIDETACHED and _filler == "primary" and _q_med < 1.0:
+                    # The lobe-filling PRIMARY is the more massive star (Entry 186).
+                    flags.append("q_lt_1_lobe_filler_more_massive")
                 if morphology_kind != CONTACT:
-                    _lobe_frac = (float(bundle.get_value("requiv", component="primary", context="component"))
-                                  / float(bundle.get_value("requiv_max", component="primary",
+                    # The star NOT held at its lobe: the primary, except for a semi-detached
+                    # model whose primary fills (then the secondary; Entry 186).
+                    _free = ("secondary" if morphology_kind == SEMIDETACHED and _filler == "primary"
+                             else "primary")
+                    _lobe_frac = (float(bundle.get_value("requiv", component=_free, context="component"))
+                                  / float(bundle.get_value("requiv_max", component=_free,
                                                            context="component")))
                     if _lobe_frac >= earlywarn.LOBE_FILL_PARK:
-                        flags.append(f"primary_near_roche_lobe:{_lobe_frac:.3f}")
+                        flags.append(f"{_free}_near_roche_lobe:{_lobe_frac:.3f}")
             except Exception:
                 pass
             if star_name in PARK_OVERRIDDEN:

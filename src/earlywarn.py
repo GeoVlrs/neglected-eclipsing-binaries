@@ -64,13 +64,15 @@ FTI_MIN_CADENCE_S: float = 300.0
 HEALTH_COLUMNS = ["ts", "run_id", "star", "stage", "level", "code", "detail"]
 
 # What to do when a DETACHED fit puts a star on its Roche lobe. The semi-detached
-# path (Script 04) models a lobe-filling SECONDARY only.
+# path (Script 04) models a lobe-filling secondary by default, and a lobe-filling
+# primary for the stars in morphology.SEMIDETACHED_FILLER (Entry 186).
 _LOBE_FIX = {
     "secondary": ("likely semi-detached: add the star to MORPHOLOGY_OVERRIDE in morphology.py "
                   "as SEMIDETACHED, re-run Script 04 for it, relaunch"),
-    "primary": ("the PRIMARY (hotter star) fills its lobe: the semi-detached path only models a "
-                "lobe-filling secondary, so this needs a decision (near-contact / contact "
-                "routing, or accept the detached fit with IGNORE_PARK)"),
+    "primary": ("the PRIMARY (hotter star) fills its lobe: test the type first "
+                "(Audits/audit_model_tests.py --geometry sd1 / sd2 / contact); if sd1 wins, add the "
+                "star to MORPHOLOGY_OVERRIDE as SEMIDETACHED and to SEMIDETACHED_FILLER as "
+                "'primary', re-run Script 04, relaunch (or accept the detached fit with IGNORE_PARK)"),
 }
 
 
@@ -99,23 +101,31 @@ def ignored_stars() -> set:
     return {s.strip() for s in raw.split(";") if s.strip()}
 
 
+def semidetached_filler(bundle) -> Optional[str]:
+    """The component whose radius PHOEBE's semidetached constraint holds at its Roche
+    lobe ('secondary' or 'primary', Entry 186), or None for a bundle without one. The
+    bundle is the record of how Script 04 built the star, so Script 05 reads it here."""
+    for comp in ("secondary", "primary"):
+        try:
+            ps = bundle.filter(context="constraint", qualifier="requiv",
+                               component=comp, check_visible=False)
+            for param in ps.to_list():
+                if getattr(param, "constraint_func", "") == "semidetached":
+                    return comp
+        except Exception:
+            continue
+    return None
+
+
 def bundle_kind(bundle) -> str:
-    """Geometry the bundle was BUILT with: contact envelope → contact; secondary
-    radius held by PHOEBE's semidetached constraint → semidetached; else detached."""
+    """Geometry the bundle was BUILT with: contact envelope → contact; a radius held
+    by PHOEBE's semidetached constraint (either star) → semidetached; else detached."""
     try:
         if "contact_envelope" in list(bundle.components):
             return CONTACT
     except Exception:
         pass
-    try:
-        ps = bundle.filter(context="constraint", qualifier="requiv",
-                           component="secondary", check_visible=False)
-        for param in ps.to_list():
-            if getattr(param, "constraint_func", "") == "semidetached":
-                return SEMIDETACHED
-    except Exception:
-        pass
-    return DETACHED
+    return SEMIDETACHED if semidetached_filler(bundle) else DETACHED
 
 
 def read_ephem_period(timing_dir: str, safe: str) -> Optional[float]:
@@ -155,13 +165,16 @@ def preflight_file_checks(safe: str, bundle_path: str, lightcurve_dir: str,
 
 def preflight_bundle_checks(bundle, kind: str, ephem_period: Optional[float],
                             check_data: bool = True, q_adopted: Optional[dict] = None,
-                            q_required: bool = False) -> list:
+                            q_required: bool = False,
+                            expected_filler: Optional[str] = None) -> list:
     """Bundle geometry, period, data and compute options as Script 05 expects.
 
     For a contact star, `q_adopted` is morphology.read_q_adopted()'s dict: the
     bundle must carry that mass ratio (Entry 90: q is fixed in the fit, and 0.5
     for every star biased i by 5-16 degrees). With q_required, a contact star
-    without an adopted q is a finding too."""
+    without an adopted q is a finding too. For a semi-detached star,
+    `expected_filler` is morphology.semidetached_filler(star): the bundle's lobe
+    constraint must sit on that star (Entry 186)."""
     out = []
     if kind == CONTACT and (q_adopted or q_required):
         if not q_adopted:
@@ -181,6 +194,13 @@ def preflight_bundle_checks(bundle, kind: str, ephem_period: Optional[float],
         out.append(("morphology_mismatch",
                     f"routing says {kind} but the bundle was built {built}",
                     "re-run Script 04 for this star (morphology.py changed after the build)"))
+    elif kind == SEMIDETACHED and expected_filler:
+        filler = semidetached_filler(bundle)
+        if filler != expected_filler:
+            out.append(("lobe_filler_mismatch",
+                        f"morphology.SEMIDETACHED_FILLER says the {expected_filler} fills its lobe, "
+                        f"but the bundle constrains the {filler}",
+                        "re-run Script 04 for this star (SEMIDETACHED_FILLER changed after the build)"))
     if ephem_period is not None:
         try:
             p_bundle = float(bundle.get_value("period", component="binary", context="component"))
@@ -227,9 +247,10 @@ def preflight_bundle_checks(bundle, kind: str, ephem_period: Optional[float],
 
 
 # ── 2. post-NM ────────────────────────────────────────────────────────────────
-def post_nm_assess(bundle, bounds: dict, kind: str) -> tuple:
+def post_nm_assess(bundle, bounds: dict, kind: str, filler: str = "secondary") -> tuple:
     """(parks, warns, values) for the adopted Nelder-Mead solution.
-    `bounds` maps each fitted twig to its (lo, hi) prior."""
+    `bounds` maps each fitted twig to its (lo, hi) prior; `filler` is the
+    lobe-filling star of a semi-detached model (semidetached_filler)."""
     parks, warns, values = [], [], {}
     for twig, (lo, hi) in bounds.items():
         try:
@@ -255,17 +276,18 @@ def post_nm_assess(bundle, bounds: dict, kind: str) -> tuple:
                               f"{comp} fills {ratio:.3f} of its Roche lobe after Nelder-Mead "
                               f"(park at >= {LOBE_FILL_PARK})", _LOBE_FIX[comp]))
     elif kind == SEMIDETACHED:
-        # The secondary fills its lobe by construction. A primary near its own lobe
-        # is a legitimate near-contact solution — RZ Dra's literature solution has
-        # 0.98 (Entry 87) — so it warns and never parks.
+        # The filler (by default the secondary) fills its lobe by construction. The
+        # other star near its own lobe is a legitimate near-contact solution — RZ Dra's
+        # literature solution has 0.98 (Entry 87) — so it warns and never parks.
+        free = "primary" if filler == "secondary" else "secondary"
         try:
-            r     = float(bundle.get_value("requiv", component="primary", context="component"))
-            r_max = float(bundle.get_value("requiv_max", component="primary", context="component"))
+            r     = float(bundle.get_value("requiv", component=free, context="component"))
+            r_max = float(bundle.get_value("requiv_max", component=free, context="component"))
             ratio = r / r_max if r_max > 0 else float("nan")
-            values["requiv/requiv_max@primary"] = ratio
+            values[f"requiv/requiv_max@{free}"] = ratio
             if ratio >= LOBE_FILL_PARK:
-                warns.append(("primary_near_lobe",
-                              f"primary at {ratio:.3f} of its Roche lobe (near-contact; both "
+                warns.append((f"{free}_near_lobe",
+                              f"{free} at {ratio:.3f} of its Roche lobe (near-contact; both "
                               "stars at their lobes if ~1.0)"))
         except Exception:
             pass

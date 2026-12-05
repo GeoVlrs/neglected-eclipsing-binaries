@@ -161,7 +161,7 @@ NOTE_LETTERS = {
                         "kept and documented (Entry 78)"),
     "ceiling":    ("b", "MCMC stopped at the step ceiling; the $50\\tau$ gate was not met"),
     "railed":     ("c", "posterior railed at a prior bound; quoted interval is a limit"),
-    "blend":      ("d", "blended with a variable neighbour (BW/BV Dra, 16\\arcsec)"),
+    "blend":      ("d", "blended with a variable neighbour (BW/BV Dra, 16$''$)"),
     "sap":        ("e", "SAP flux (PDCSAP distorted every sector)"),
     "clipped":    ("f", "error-scaled interval clipped at a prior bound"),
     # Entry 89 (multi-start Nelder-Mead, wider semi-detached q prior).
@@ -170,12 +170,17 @@ NOTE_LETTERS = {
     # Entry 90 (adopted mass ratio for contact stars).
     "q_weak":     ("i", "flat $q$-search curve: the photometric $q$ is poorly constrained"),
     "q_half":     ("j", "fitted with the former placeholder $q = 0.5$ (superseded)"),
+    # Entry 186-187 (semi-detached with the PRIMARY at its lobe: SU Cep); Entry 195.
+    "q_lt_1":     ("k", "$q < 1$: the lobe-filling primary is the more massive star"),
+    "near_lobe_s": ("l", "secondary within 3\\,\\% of its Roche lobe (near-contact)"),
+    "start_fit":  ("m", "chain started from a settled test fit; the start-up optimiser was "
+                        "skipped (radiosity solver abort)"),
 }
 MORPH_SHORT = {"contact": "C", "detached": "D", "semidetached": "SD"}
 
 
 def q_systematics() -> dict:
-    """{star: (incl_sys_q, fillout_sys_q)} from Audits/q_systematics.csv
+    """{star: (incl_sys_q, fillout_sys_q, incl range, fillout range)} from Audits/q_systematics.csv
     (Audits/audit_q_systematics.py, Entry 112): the change in i and f over the
     q range (published error, or +-15 % for a q-search value). {} if absent."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Audits", "q_systematics.csv")
@@ -183,10 +188,22 @@ def q_systematics() -> dict:
     try:
         with open(path, newline="", encoding="utf-8") as handle:
             for row in csv.DictReader(handle):
-                out[row["star"]] = (_to_float(row.get("incl_sys_q")), _to_float(row.get("fillout_sys_q")))
+                out[row["star"]] = (_to_float(row.get("incl_sys_q")), _to_float(row.get("fillout_sys_q")),
+                                    q_range(row, "incl"), q_range(row, "fillout"))
     except OSError:
         return {}
     return out
+
+
+def q_range(row: dict, name: str):
+    """(lo, hi) of the signed q term (Entry 203): min/max of the per-side shifts (under the S1+ rule
+    of Entry 240 each side carries the largest shift over its half of the range, ends and interior
+    fits) and zero (the adopted q); None when the table has no per-side values."""
+    vals = [_to_float(row.get(f"{name}_sys_q_{s}")) for s in ("lo", "hi")]
+    vals = [v for v in vals if not math.isnan(v)]
+    if not vals:
+        return None
+    return min(vals + [0.0]), max(vals + [0.0])
 
 
 def with_systematic(cell: str, sys_value: float, decimals: int, label: str = "q") -> str:
@@ -215,8 +232,13 @@ def with_systematic_range(cell: str, lo: float, hi: float, decimals: int, label:
         return cell
     if lo <= 0.0 <= hi and f"{-lo:.{decimals}f}" == f"{hi:.{decimals}f}":
         return with_systematic(cell, hi, decimals, label)
-    return (cell[:-1] + r"\,{}^{" + f"{hi:+.{decimals}f}" + "}_{" + f"{lo:+.{decimals}f}"
-            + "}{}_{" + label + "}$")
+    lo_s, hi_s = f"{lo:+.{decimals}f}", f"{hi:+.{decimals}f}"
+    zero = f"{0.0:.{decimals}f}"
+    if lo_s == "+" + zero:          # a lower bound of zero reads -0 (Entry 203: one-sided q terms)
+        lo_s = "-" + zero
+    if hi_s == "-" + zero:
+        hi_s = "+" + zero
+    return cell[:-1] + r"\,{}^{" + hi_s + "}_{" + lo_s + "}{}_{" + label + "}$"
 
 
 def audit_rows(name: str) -> dict:
@@ -261,11 +283,90 @@ def notes_for(data: dict) -> list[str]:
         keys.append("q_gt_1")
     if "primary_near_roche_lobe" in flags:
         keys.append("near_lobe")
+    if "q_lt_1_lobe_filler_more_massive" in flags:
+        keys.append("q_lt_1")
+    if "secondary_near_roche_lobe" in flags:
+        keys.append("near_lobe_s")
+    if "nm_skipped_start_from_test_fit" in flags:
+        keys.append("start_fit")
     if "q_weak_photometric" in flags:
         keys.append("q_weak")
     if "fillout_factor" in data and not text.get("q_source"):
         keys.append("q_half")
     return keys
+
+
+# Multi-page form (5 Dec 2026; the sample grows to 60): --longtable writes each table as a landscape longtable
+# (pdflscape), rows grouped by model type and in natural alphabetical order within a group, the column header
+# repeated on every page and the note legend after the table. Without the flag the single-float form is unchanged.
+LONGTABLE = False
+GROUPS = [("contact", "Contact systems"), ("semidetached", "Semi-detached systems"),
+          ("detached", "Detached systems"), ("pending", "Not yet finished")]
+
+
+def _natural(name: str):
+    import re as _re
+    return [int(t) if t.isdigit() else t.lower() for t in _re.split(r"(\d+)", name)]
+
+
+def emit_table(rows: list, ncol: int, colspec: str, header: str, caption: str, continued: str,
+               label: str, notes: str = "") -> None:
+    """rows: (group, star, latex_row). Prints the single float (catalogue order) or the multi-page form."""
+    if not LONGTABLE:
+        print(r"\begin{table}[htbp]")
+        print(r"\centering")
+        print(r"\sffamily\scriptsize")
+        print(r"\caption{" + caption + (" " + notes if notes else "") + "}")
+        print(r"\label{" + label + "}")
+        print(r"\begin{tabular}{" + colspec + "}")
+        print(r"\toprule")
+        print(header)
+        print(r"\midrule")
+        for row in rows:
+            print(row[2])
+        print(r"\bottomrule")
+        print(r"\end{tabular}")
+        print(r"\end{table}")
+        return
+    known = {k for k, _ in GROUPS}
+    rows = [(g if g in known else "pending", n, r) for g, n, r in rows]
+    print(r"\begin{landscape}")
+    print(r"\begingroup")
+    print(r"\sffamily\scriptsize")
+    print(r"\setlength{\LTcapwidth}{\linewidth}")
+    print(r"\renewcommand{\arraystretch}{1.2}")
+    print(r"\begin{longtable}{" + colspec + "}")
+    print(r"\caption{" + caption + r"}\label{" + label + r"}\\")
+    print(r"\toprule")
+    print(header)
+    print(r"\midrule")
+    print(r"\endfirsthead")
+    print(r"\caption[]{" + continued + r" (continued).}\\")
+    print(r"\toprule")
+    print(header)
+    print(r"\midrule")
+    print(r"\endhead")
+    print(r"\midrule")
+    print(r"\multicolumn{" + str(ncol) + r"}{r}{\textit{continued on the next page}}\\")
+    print(r"\endfoot")
+    print(r"\bottomrule")
+    print(r"\endlastfoot")
+    first = True
+    for key, title in GROUPS:
+        group = sorted((r for r in rows if r[0] == key), key=lambda r: _natural(r[1]))
+        if not group:
+            continue
+        if not first:
+            print(r"\midrule")
+        print(r"\multicolumn{" + str(ncol) + r"}{l}{\textit{" + title + r"}}\\")
+        for row in group:
+            print(row[2])
+        first = False
+    print(r"\end{longtable}")
+    if notes:
+        print(r"\noindent " + notes + r"\par")
+    print(r"\endgroup")
+    print(r"\end{landscape}")
 
 
 def render_latex_results_table(target_names: list[str]) -> None:
@@ -289,7 +390,7 @@ err_scale in the results file). q is FIXED for contact stars at the adopted
     for star_name in target_names:
         parameter_data = read_results_file(star_name)
         if parameter_data is None:
-            rows.append(fr"{star_name} & \multicolumn{{9}}{{c}}{{[Pending Optimization]}} \\")
+            rows.append(("pending", star_name, fr"{star_name} & \multicolumn{{9}}{{c}}{{[Pending Optimization]}} \\"))
             continue
         text  = parameter_data.get("_text", {})
         morph = text.get("morphology", "")
@@ -319,20 +420,32 @@ err_scale in the results file). q is FIXED for contact stars at the adopted
                 q_cell = q_cell[:-1] + "^{" + mark + "}$"
         if morph == "contact":
             geom_cell = format_with_uncertainty(parameter_data.get("fillout_factor"), decimals=3)
-            if star_name in q_sys:      # systematic from the fixed q (Entry 112)
-                incl_cell = with_systematic(incl_cell, q_sys[star_name][0], decimals=1)
-                geom_cell = with_systematic(geom_cell, q_sys[star_name][1], decimals=3)
+            if star_name in q_sys:      # systematic from the fixed q (Entry 112); signed since Entry 203
+                si, sf, ri, rf = q_sys[star_name]
+                incl_cell = (with_systematic_range(incl_cell, ri[0], ri[1], 1, "q") if ri
+                             else with_systematic(incl_cell, si, decimals=1))
+                geom_cell = (with_systematic_range(geom_cell, rf[0], rf[1], 3, "q") if rf
+                             else with_systematic(geom_cell, sf, decimals=3))
         else:
-            r1 = format_with_uncertainty(parameter_data.get("r1_frac"), decimals=4)
+            # The star held at its lobe: the secondary, except when the PRIMARY fills
+            # (flag r1_constrained_to_roche_lobe; SU Cep, Entry 186).
+            filler = "primary" if "r1_constrained_to_roche_lobe" in text.get("flags", "") else "secondary"
+            r1_entry = parameter_data.get("r1_frac")
             r2_entry = parameter_data.get("r2_frac")
-            if morph == "semidetached" and not math.isnan(_to_float(eb.get("r2"))):
+            if morph == "semidetached" and filler == "secondary" and not math.isnan(_to_float(eb.get("r2"))):
                 # r2 follows q through the lobe constraint: its error comes from the
                 # q posterior (audit_error_budget.py), the value stays the results'.
                 r2_entry = (r2_entry[0] if r2_entry else _to_float(eb.get("r2")),
                             _to_float(eb.get("r2_lo")), _to_float(eb.get("r2_hi")))
+            if morph == "semidetached" and filler == "primary" and not math.isnan(_to_float(eb.get("r1"))):
+                r1_entry = (r1_entry[0] if r1_entry else _to_float(eb.get("r1")),
+                            _to_float(eb.get("r1_lo")), _to_float(eb.get("r1_hi")))
+            r1 = format_with_uncertainty(r1_entry, decimals=4)
             r2 = format_with_uncertainty(r2_entry, decimals=4)
-            if morph == "semidetached":
+            if morph == "semidetached" and filler == "secondary":
                 r2 = r2[:-1] + r"\,{}^{\ddagger}$" if r2 != "--" else r2
+            if morph == "semidetached" and filler == "primary":
+                r1 = r1[:-1] + r"\,{}^{\ddagger}$" if r1 != "--" else r1
             geom_cell = f"{r1}, {r2}"
         chi2 = parameter_data.get("chi2_red", (float("nan"),))[0]
         chi2_cell = "--" if math.isnan(chi2) else f"{chi2:.2f}"
@@ -340,21 +453,23 @@ err_scale in the results file). q is FIXED for contact stars at the adopted
         # Near-lobe note from the posterior (share of draws above 0.97 of the lobe).
         if _to_float(eb.get("r1_lobe_p97")) >= 0.10 and "near_lobe" not in keys:
             keys.append("near_lobe")
+        if _to_float(eb.get("r2_lobe_p97")) >= 0.10 and "near_lobe_s" not in keys:
+            keys.append("near_lobe_s")
         for k in keys:
             if k not in used_notes:
                 used_notes.append(k)
         notes_cell = ",".join(NOTE_LETTERS[k][0] for k in keys)
-        rows.append(f"{star_name} & {MORPH_SHORT.get(morph, morph)} & {t1_cell} & {t2_cell} & "
-                    f"{ratio_cell} & {incl_cell} & {q_cell} & {geom_cell} & {chi2_cell} & "
-                    f"{notes_cell} \\\\")
+        rows.append((morph, star_name,
+                     f"{star_name} & {MORPH_SHORT.get(morph, morph)} & {t1_cell} & {t2_cell} & "
+                     f"{ratio_cell} & {incl_cell} & {q_cell} & {geom_cell} & {chi2_cell} & "
+                     f"{notes_cell} \\\\"))
 
     legend = "; ".join(f"$^{{{NOTE_LETTERS[k][0]}}}$ {NOTE_LETTERS[k][1]}"
                        for k in NOTE_LETTERS if k in used_notes)
     print("\n% --- AUTOMATED RESULTS TABLE (generated by GenerateThesisTables.py) ---")
-    print(r"\begin{table}[htbp]")
-    print(r"\centering")
-    print(r"\sffamily\scriptsize")
-    print(r"\caption{Derived parameters. Model: C contact, D detached, SD semi-detached. "
+    caption = (r"Derived parameters"
+          + (r", grouped by model type. " if LONGTABLE else ". ")
+          + r"Model: C contact, D detached, SD semi-detached. "
           r"$T_1$ is held fixed: Gaia DR3 MSC unless marked ($^{G}$\,Gaia GSP-Phot, "
           r"$^{S}$\,spectral type, $^{L}$\,LAMOST and spectral type). The light curve "
           r"measures $T_2/T_1$; $T_2$ is quoted for that $T_1$, and its second term "
@@ -364,28 +479,25 @@ err_scale in the results file). q is FIXED for contact stars at the adopted
           r"along the 6600--8000\,K ramp, which can make it asymmetric. "
           r"Contact $q$ is held fixed at the adopted value: "
           r"$^{\dagger}$\,published spectroscopic mass ratio, $^{\S}$\,photometric "
-          r"$q$-search minimum; $q = m_2/m_1$ with star 1 the hotter component, so "
-          r"$q > 1$ marks a W-type system. "
+          r"$q$-search minimum; $q = m_2/m_1$, where star 1 is the star eclipsed at the deeper TESS "
+          r"minimum (phase 0), usually but not always the hotter one ($T_2/T_1 > 1$ marks the exceptions), "
+          r"so $q > 1$ means that star 1 is the less massive star. "
           r"$^{\ddagger}$\,set by the Roche-lobe constraint. Uncertainties are 1$\sigma$ "
           r"MCMC intervals scaled by $\sqrt{\chi^2_\nu}$; for contact stars a second term "
-          r"$\pm s_q$ on $i$ and $f$ is the systematic from the fixed $q$ (published error, or "
-          r"$\pm15$\,\% for a $q$-search value). The residuals are correlated, so the "
+          r"$s_q$ on $i$ and $f$ is the systematic from the fixed $q$: the largest change, with its "
+          r"sign, if the true $q$ lay elsewhere in its range (published error; a $q$-search value: "
+          r"$\pm15$\,\% with complete eclipses, a factor of 1.59 with partial ones; "
+          r"Section~\ref{sec:tests}), so a one-sided term means the whole range moves the parameter "
+          r"the same way. The residuals are correlated, so the "
           r"statistical terms are lower limits; Table~\ref{tab:error-budget} gives the "
           r"factor $\beta$ and the spot and limb-darkening terms. Geometry: fill-out $f$ (C) or "
           r"fractional radii $r_1, r_2$ (D, SD); a lobe-filling $r_2$ takes its error from "
-          r"the $q$ posterior. "
-          + (r"Notes: " + legend + "." if legend else "") + "}")
-    print(r"\label{tab:results}")
-    print(r"\begin{tabular}{l c c c c c c c c l}")
-    print(r"\toprule")
-    print(r"Target & Model & $T_1$ (K) & $T_2$ (K) & $T_2/T_1$ & $i$ ($^\circ$) & $q$ & "
-          r"$f$ / $r_1, r_2$ & $\chi^2_\nu$ & Notes \\")
-    print(r"\midrule")
-    for row in rows:
-        print(row)
-    print(r"\bottomrule")
-    print(r"\end{tabular}")
-    print(r"\end{table}")
+          r"the $q$ posterior.")
+    notes = (r"Notes: " + legend + ".") if legend else ""
+    emit_table(rows, 10, "l c c c c c c c c l",
+               r"Target & Model & $T_1$ (K) & $T_2$ (K) & $T_2/T_1$ & $i$ ($^\circ$) & $q$ & "
+               r"$f$ / $r_1, r_2$ & $\chi^2_\nu$ & Notes \\",
+               caption, "Derived parameters", "tab:results", notes)
 
 
 def render_error_budget_table(target_names: list[str]) -> None:
@@ -396,11 +508,29 @@ def render_error_budget_table(target_names: list[str]) -> None:
     for star in target_names:
         eb = budget.get(star)
         if not eb:
+            if LONGTABLE:      # multi-page form lists unfinished stars too (only when the catalogue includes them)
+                rows.append(("pending", star, fr"{star} & \multicolumn{{9}}{{c}}{{[Pending]}} \\"))
             continue
         f = lambda k, d: ("--" if math.isnan(_to_float(eb.get(k))) else f"{_to_float(eb.get(k)):.{d}f}")
         contact = eb.get("morphology") == "contact"
-        rng = lambda s: s.replace("..", "--") if s else "--"     # "+0.3..+1.0" -> "+0.3--+1.0"
+        # "+0.3..+1.0" -> "$+0.3$--$+1.0$" (5 Dec 2026: in math, so a minus sign is not a hyphen)
+        rng = lambda s: ("$" + s.replace("..", "$--$") + "$") if s else "--"
         spot_i = rng(eb.get("spot_i_deg"))
+
+        def qcell(name, d):
+            """The q term as a signed range (Entry 203), symmetric where no per-end values exist."""
+            r = q_range(eb, name)
+            if r is None:
+                return f(f"{name}_sys_q", d)
+            lo, hi = r
+            if f"{-lo:.{d}f}" == f"{hi:.{d}f}":
+                return f"$\\pm{hi:.{d}f}$"
+            lo_s, hi_s, zero = f"{lo:+.{d}f}", f"{hi:+.{d}f}", f"{0.0:.{d}f}"
+            lo_s = "-" + zero if lo_s == "+" + zero else lo_s       # a zero lower bound reads -0
+            hi_s = "+" + zero if hi_s == "-" + zero else hi_s
+            # S1+ rule (Entry 240): a shift taken at the 90 deg bound of i is a lower limit
+            star_mark = r"^{\ast}" if (name == "incl" and "boundary-limited" in (eb.get("q_term_src") or "")) else ""
+            return f"${lo_s}/{hi_s}{star_mark}$"
         # l3 as a share of the system's mean light in the model (Entries 136-137);
         # error_budget.csv carries the converted values (l3_pct, l3_pct_lo/_hi)
         l3_txt = eb.get("l3", "none") or "none"
@@ -412,6 +542,10 @@ def render_error_budget_table(target_names: list[str]) -> None:
             l3 = "none"
         else:
             l3 = "k?"          # third light without a current k: do not print raw l3_frac
+        # semi-detached with a double-lined orbit (review, 5 Dec 2026): the shift a fit at the spectroscopic q
+        # produces (qrv term, Entries 204-208), marked v; it was quoted in the text but missing from the table
+        qrv = _to_float(eb.get("qrv_i_deg"))
+        qrv_cell = "--" if math.isnan(qrv) else f"${qrv:+.2f}^{{v}}$"
         lo, hi = t1_term(eb)
         if math.isnan(lo) or math.isnan(hi):
             t1t = "--"
@@ -419,39 +553,41 @@ def render_error_budget_table(target_names: list[str]) -> None:
             t1t = f"$\\pm{hi:.0f}$"
         else:
             t1t = f"${lo:+.0f}/{hi:+.0f}$"
-        rows.append(
+        rows.append((eb.get("morphology", ""), star,
             f"{star} & {f('beta', 1)} & {f('T2_sig', 0)} & {t1t} & "
-            f"{f('incl_sig', 2)} & {f('incl_sys_q', 2) if contact else '--'} & {spot_i} & "
-            f"{rng(eb.get('ld_incl'))} & "
-            f"{(f('fillout_sig', 3) + ' / ' + f('fillout_sys_q', 3)) if contact else '--'} & {l3} \\\\")
+            f"{f('incl_sig', 2)} & {qcell('incl', 2) if contact else qrv_cell} & {spot_i} & "
+            f"{rng(eb.get('ld_incl'))}"
+            f"{('; atm ' + rng(eb.get('atm_i_deg'))) if eb.get('atm_i_deg') else ''} & "
+            f"{(f('fillout_sig', 3) + ' / ' + qcell('fillout', 3)) if contact else '--'} & {l3} \\\\"))
     if not rows:
         return
     print("\n% --- ERROR BUDGET (generated by GenerateThesisTables.py from Audits/error_budget.csv) ---")
-    print(r"\begin{table}[htbp]")
-    print(r"\centering")
-    print(r"\sffamily\scriptsize")
-    print(r"\caption{Error budget of the finished stars. $\beta$: correlated-residual factor "
+    caption = (r"Error budget of the finished stars"
+          + (r", grouped by model type as in Table~\ref{tab:results}. " if LONGTABLE else ". ")
+          + r"$\beta$: correlated-residual factor "
           r"(time-averaging method; a lower limit), by which the statistical (MCMC) terms "
           r"should be multiplied. $T_2$: statistical term and the term from $T_1$ "
           r"(Table~\ref{tab:results}). $i$: statistical term, the term from the fixed $q$ "
-          r"(contact), the shift a cool spot produces where the O'Connell effect "
-          r"is $\geq 1$\,\% (sample-wide, from spot tests on eight stars), or the shift from the "
-          r"star's own spotted fits where these exist, and the limb-darkening shift (linear 0.6 "
-          r"against tabulated coefficients, sample-wide). $f$: statistical / fixed-$q$ terms. "
+          r"(contact; the largest signed change over the $q$ range, from fits at its ends and, where "
+          r"the fit worsens steeply inside the range, at interior values; $^{\ast}$: reached at the "
+          r"$90^\circ$ bound of $i$, so a lower limit; for a semi-detached system whose $q$ is fitted, "
+          r"$^{v}$ marks the shift a fit at the spectroscopic $q$ of a double-lined orbit produces), "
+          r"the shift from the star's "
+          r"own spotted fits where these exist, else, where the O'Connell effect is $\geq 1$\,\%, the "
+          r"sample-wide range from the spot tests, and the limb-darkening shift (the quadratic "
+          r"law~\cite{claret2017} against the linear 0.6, from the star's own pair of fits, as a range "
+          r"from zero; sample-wide 0.8--2.1$^\circ$ where the pair has not been run), with "
+          r"``atm'' the shift from model-atmosphere intensities where it exceeds $0.2^\circ$ "
+          r"(Section~\ref{sec:tests}). "
+          r"$f$: statistical / fixed-$q$ terms. "
           r"$l_3$: third light in per cent of the system's mean light in the model "
           r"(fitted: median and 68\,\% interval; converted from PHOEBE's fractional "
-          r"parameter), or none.}")
-    print(r"\label{tab:error-budget}")
-    print(r"\begin{tabular}{l c c c c c c c c l}")
-    print(r"\toprule")
-    print(r"Target & $\beta$ & $T_2$ stat & $T_2$ ($T_1$) & $i$ stat & $i$ ($q$) & $i$ (spot) "
-          r"& $i$ (LD) & $f$ stat / ($q$) & $l_3$ (\%) \\")
-    print(r"\midrule")
-    for row in rows:
-        print(row)
-    print(r"\bottomrule")
-    print(r"\end{tabular}")
-    print(r"\end{table}")
+          r"parameter), or none (no third light modelled, i.e. held at zero). "
+          r"--: not applicable or not measured.")
+    emit_table(rows, 10, "l c c c c c c c c l",
+               r"Target & $\beta$ & $T_2$ stat & $T_2$ ($T_1$) & $i$ stat & $i$ ($q$) & $i$ (spot) "
+               r"& $i$ (LD) & $f$ stat / ($q$) & $l_3$ (\%) \\",
+               caption, "Error budget", "tab:error-budget")
 
 
 if __name__ == "__main__":
@@ -462,6 +598,9 @@ if __name__ == "__main__":
     import runstats
     _run_tracker = runstats.RunTracker("GenerateThesisTables", catalogue=_rs_sys.argv[1:],
                                        per_star=False)
+    if "--longtable" in sys.argv:          # multi-page grouped form (5 Dec 2026)
+        sys.argv.remove("--longtable")
+        LONGTABLE = True
     catalog        = sys.argv[1] if len(sys.argv) > 1 else None
     thesis_targets = load_target_names(catalog)
     render_latex_results_table(thesis_targets)

@@ -87,10 +87,60 @@ MORPHOLOGY_OVERRIDE: dict[str, str] = {
     # Totally eclipsing deep contact (AJ 170, 115, 2025; photometric q 0.343, i 90,
     # not reproduced by our sector-81 curve, Entry 122). q from our own ContactQSearch.
     "V576 Lyr": CONTACT,
-    # SU Cep and V505 Cyg stay detached (they park; near-contact run after queue A).
+    # Catalogue EB (routed detached until Entry 184). Double-lined orbit q 0.2265 from 39
+    # velocities (Rucinski et al. 2003, DDO VII; SB9 2032) and a contact solution (Gazeas
+    # et al. 2006: fill-out 23 %, i 68.1); our TESS curve varies continuously (cos 2phi
+    # amplitude 0.134, 9 % change within +-0.12 of quadrature, maxima not flat). User
+    # decision 20 Nov 2026 (option a): contact, q from the spectroscopic value.
+    "V921 Her": CONTACT,
+    # Catalogue EB; parked as detached (Entry 121). SUT retest at T1 11 678 K (Entries
+    # 185-186; Runs/sucep_retest/): the HOTTER star fills its lobe (sd1 chi2 73.1, settled;
+    # the other star at 0.95 of its lobe); detached 82.4 (r1 at its lobe), contact >= 1230
+    # (fill-out at its floor). Lu & Scarfe 1992: "marginal contact", q 1.0-1.5 (B, V).
+    # The lobe-filling PRIMARY is set in SEMIDETACHED_FILLER below.
+    "SU Cep": SEMIDETACHED,
+    # V505 Cyg stays detached (it parks; near-contact run after queue A).
     # "FI Boo": DETACHED,   # DETECTOR FALSE POSITIVE — light curve is clearly EW/contact
     #                       # (continuous variation + O'Connell); kept CONTACT. See log.
 }
+
+# Which star fills its Roche lobe in a SEMIDETACHED model (Entry 186). Default "secondary"
+# (the cooler star: Algols, the SD2 form). "primary" = the hotter star eclipsed at phase 0
+# fills its lobe (the SD1 form; Audits/audit_model_tests.py --geometry sd1). Script 04 puts
+# PHOEBE's 'semidetached' constraint on this component; Script 05 and earlywarn read the
+# filler from the bundle itself (earlywarn.semidetached_filler), and the preflight parks a
+# bundle whose filler differs from this table (re-run Script 04 after a change here).
+SEMIDETACHED_FILLER: dict[str, str] = {
+    "SU Cep": "primary",
+}
+
+
+# Stars whose Script-05 start-up optimizer (multi-start Nelder-Mead) is SKIPPED: the chain
+# starts from a settled test fit instead (Entry 186). Use only when the start-up stage cannot
+# run: under MPI, PHOEBE's radiosity solver failing to converge on any worker
+# ("mesh_radiosity_problem_nbody_convex::slow convergence") aborts the whole job, while the
+# single-process test tool records such a model as failed and goes on. SU Cep: four smokes on
+# 22 Nov 2026 died in the start-up stage from three different starts (q 1.5 twice, q 0.4),
+# with Horvat and with Wilson irradiation; its settled sd1 test fit (fit rule, Entry 183) had
+# no radiosity failure in 981 models. Value: the test fit's result file (from Code/). Script 05
+# checks that the fit's geometry and T1 match the bundle and that every value lies inside the
+# priors, then runs the mesh check at that point; results carry nm_skipped_start_from_test_fit.
+NM_START_FROM_FIT: dict[str, str] = {
+    "SU Cep": "Runs/model_tests/SUT/SU_Cep_sd1_q0.974free_ldlegacy_gdramp_l3none_t111678_sutsd1_r3.json",
+}
+
+
+def nm_start_from_fit(star_name: str) -> str:
+    """The test-fit result file whose values replace the start-up optimizer, or ''."""
+    return NM_START_FROM_FIT.get(star_name, "")
+
+
+def semidetached_filler(star_name: str) -> str:
+    """'primary' or 'secondary': the star of a SEMIDETACHED model that fills its lobe."""
+    filler = SEMIDETACHED_FILLER.get(star_name, "secondary").strip().lower()
+    if filler not in ("primary", "secondary"):
+        raise ValueError(f"SEMIDETACHED_FILLER[{star_name!r}] = {filler!r}; expected primary or secondary")
+    return filler
 
 # Upper prior bound on the contact fill-out factor. 0.50 until Entry 90; published
 # fill-outs reach 0.84-0.88 (II UMa, FN Cam, V857 Her). A mesh probe at 2000
@@ -161,6 +211,26 @@ def read_star_priors(targets_dir: str) -> dict:
                 except (KeyError, TypeError, ValueError):
                     continue
     except OSError:
+        return {}
+    return out
+
+
+def read_star_prior_modes(targets_dir: str) -> dict:
+    """
+    {star: {twig: mode}} from the optional `mode` column of star_priors.csv (Entry 183).
+    "narrow" (default, also when the column is empty or absent): Script 05 intersects the
+    row's bounds with its default prior. "set": the row's bounds replace the default, also
+    outside it (GK Cep: PHOEBE's q = 1/0.913 = 1.095, above the detached default of 1.0).
+    """
+    import csv
+    import os
+    out: dict = {}
+    try:
+        with open(os.path.join(targets_dir, "star_priors.csv"), encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                mode = (row.get("mode") or "narrow").strip().lower()
+                out.setdefault(row["name"], {})[row["twig"]] = "set" if mode == "set" else "narrow"
+    except (OSError, KeyError):
         return {}
     return out
 

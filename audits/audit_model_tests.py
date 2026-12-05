@@ -146,11 +146,21 @@ def mode_fit(a) -> int:
     t_start = time.time()
     if a.gd == "auto":      # Entry 147: production's rule unless a test forces another
         a.gd = "step8000" if a.geometry == "contact" else "ramp"
+    if a.radiative_primary and a.gd != "step8000":
+        # Entry 239: set_envelope() below re-applies the ramp/step6600 values to the primary and would silently
+        # undo --radiative-primary (TZ Lyr TLG fits of 4 Dec were plain repeats). Use --gd-primary-teff 8000.
+        raise SystemExit(f"--radiative-primary has no effect with --gd {a.gd}: the primary's own temperature sets "
+                         f"its gravity darkening. Use --gd-primary-teff 8000 (beta 1.0, albedo 1.0) instead.")
+    prev_l3 = None
     if a.start_from:
         prev = json.load(open(a.start_from, encoding="utf-8"))
+        prev_l3 = prev.get("l3_fit") if isinstance(prev.get("l3_fit"), (int, float)) else None
         a.t2, a.incl = prev["T2"], prev["incl"]
-        a.f = prev.get("f", a.f)
+        if not a.fix_f:      # --fix-f: the value given on the command line stays
+            a.f = prev.get("f", a.f)
         a.r1, a.r2 = prev["r1_a"], prev["r2_a"]
+        if a.t1 is not None and prev.get("T1"):   # --t1: start T2 at the same T2/T1 as that fit
+            a.t2 = a.t2 * float(a.t1) / float(prev["T1"])
         if a.free_q:
             a.q = prev["q"]
         # continue a spotted fit: take its spot unless given on the command line
@@ -162,7 +172,10 @@ def mode_fit(a) -> int:
     # relteff kept below its 1.0 bound so the simplex can move both ways
     a.spot_long = 90.0 if a.spot_long is None else float(a.spot_long) % 360.0
     a.spot_radius = 20.0 if a.spot_radius is None else float(a.spot_radius)
-    a.spot_relteff = 0.9 if a.spot_relteff is None else min(float(a.spot_relteff), 0.97)
+    if a.spot_hot:           # --spot-hot (Entry 174): a hot spot, relteff searched over 1.0-1.6
+        a.spot_relteff = 1.15 if a.spot_relteff is None else max(float(a.spot_relteff), 1.03)
+    else:
+        a.spot_relteff = 0.9 if a.spot_relteff is None else min(float(a.spot_relteff), 0.97)
     if a.spot:
         print(f"{a.star} [{a.label}] spot start on {a.spot}: long {a.spot_long:.1f}  "
               f"radius {a.spot_radius:.1f}  relteff {a.spot_relteff:.3f}"
@@ -176,14 +189,22 @@ def mode_fit(a) -> int:
             f"{'_ldman' if a.atm != 'blackbody' and a.atm_ld == 'manual' else ''}"
             f"{f'_gd1at{a.gd_primary_teff:.0f}' if a.gd_primary_teff is not None else ''}_l3{a.l3}"
             f"{'_spot' + a.spot if a.spot else ''}"
+            f"{'hot' if a.spot and a.spot_hot else ''}"
             f"{f'_i{a.incl:.1f}fix' if a.fix_incl else ''}"
+            f"{f'_f{a.f:.3f}fix' if a.fix_f else ''}"
             f"{'_lc' + os.path.splitext(os.path.basename(a.lc_csv))[0] if a.lc_csv else ''}"
             f"{f'_n{a.ntriangles}' if a.ntriangles else ''}"
+            f"{f'_t1{a.t1:.0f}' if a.t1 is not None else ''}"
+            f"{'_eval' if a.eval_only else ''}"
             f"{f'_s{a.l3_start_share:.3f}' if a.l3 == 'free' and a.l3_k is not None else ''}_{a.tag}.json")
     if a.skip_existing and not a.check and os.path.exists(os.path.join(a.outdir, a.label, name)):
         print(f"{a.star} [{a.label}] {name}: result exists, skipped")
         return 0
     b, src = build(a.star, a.geometry, a.q, lc_csv=a.lc_csv, ntriangles=a.ntriangles)
+    if a.t1 is not None:     # --t1 (Entry 178): the Gaia anchor test; everything below follows T1
+        b.set_value("teff@primary", float(a.t1))
+        print(f"{a.star} [{a.label}] T1 set to {a.t1:.0f} K (bundle "
+              f"{float(src.get_value('teff', component='primary', context='component')):.0f} K)", flush=True)
     t1 = float(b.get_value("teff", component="primary", context="component"))
     sma = float(b.get_value("sma", component="binary", context="component"))
     contact = a.geometry == "contact"
@@ -281,7 +302,7 @@ def mode_fit(a) -> int:
                     value=l3_start if l3_free else float(a.l3))
     if a.spot:
         b.add_feature("spot", component=a.spot, feature="spot01",
-                      colat=90.0, long=a.spot_long, radius=a.spot_radius,
+                      colat=a.spot_colat, long=a.spot_long, radius=a.spot_radius,
                       relteff=a.spot_relteff)
 
     # ── free parameters: (name, start, lo, hi, simplex scale) ────────────────
@@ -291,7 +312,10 @@ def mode_fit(a) -> int:
     if not a.fix_incl:       # --fix-incl (Entry 106): the inclination is held at --incl
         P.append(("incl", a.incl, CONTACT_INCL_FLOOR_DEG if contact else 60.0, 90.0, 1.5))
     if contact:
-        P.append(("f", a.f, 0.03, 0.95, 0.05))
+        if a.fix_f:          # --fix-f (Entry 174): a point of a fill-out profile
+            comp_put(b, "fillout_factor@contact_envelope", a.f)
+        else:
+            P.append(("f", a.f, 0.03, 0.95, 0.05))
     else:
         if a.geometry != "sd1":
             P.append(("r1", a.r1 * sma, 0.05 * sma, None, 0.02 * sma))
@@ -300,6 +324,11 @@ def mode_fit(a) -> int:
     if a.free_q:
         P.append(("q", a.q, 0.05, 12.0, 0.08))
     if l3_free:
+        # a restart continues the fitted third light (Entry 229: before, every restart began at l3_start again)
+        if a.start_from and prev_l3 is not None and 0.0 <= prev_l3 <= l3_hi:
+            l3_start = prev_l3
+            b.set_value("l3_frac", dataset="lc01", context="dataset", value=l3_start)
+            print(f"{a.star} [{a.label}] third light starts at the fit's value {l3_start:.5f}", flush=True)
         P.append(("l3_fit", l3_start, 0.0, l3_hi, l3_step))
     if ld_free:
         # diagnostic: ONE linear coefficient for both stars, fitted — what value
@@ -314,7 +343,7 @@ def mode_fit(a) -> int:
     if a.spot:
         P += [("spot_long", a.spot_long, 0.0, 360.0, 30.0),
               ("spot_radius", a.spot_radius, 5.0, 60.0, 5.0),
-              ("spot_relteff", a.spot_relteff, 0.6, 1.0, 0.03)]
+              ("spot_relteff", a.spot_relteff, *((1.0, 1.6) if a.spot_hot else (0.6, 1.0)), 0.03)]
     names = [p[0] for p in P]
     scale = np.array([p[4] for p in P])
     evals = {"n": 0, "best": (float("inf"), None)}
@@ -393,8 +422,13 @@ def mode_fit(a) -> int:
                 "lobe2": None if contact else lobe("secondary")}
         return c
 
-    res = minimize(objective, np.array([p[1] for p in P]) / scale, method="Nelder-Mead",
-                   options={"maxfev": a.maxfev, "xatol": 1e-3, "fatol": 1e-2})
+    if a.eval_only:          # --eval-only (Entry 183): one model at the start point, no fit
+        from types import SimpleNamespace
+        objective(np.array([p[1] for p in P]) / scale)
+        res = SimpleNamespace(success=False, message="eval only: one model at the start point")
+    else:
+        res = minimize(objective, np.array([p[1] for p in P]) / scale, method="Nelder-Mead",
+                       options={"maxfev": a.maxfev, "xatol": 1e-3, "fatol": 1e-2})
     if evals["best"][1] is None:
         print(f"{a.star} {a.geometry}: no valid model")
         return 1
@@ -426,7 +460,11 @@ def mode_fit(a) -> int:
            "model": snap["model"]}
     out.update({k: float(v) for k, v in zip(names, best) if k not in ("r1", "r2", "q")})
     out.setdefault("incl", float(a.incl))
+    if contact:
+        out.setdefault("f", float(a.f))
     out["fix_incl"] = bool(a.fix_incl)
+    out["fix_f"] = bool(a.fix_f)
+    out["spot_hot"] = bool(a.spot and a.spot_hot)
     out["lc_csv"] = a.lc_csv or ""
     out["ntriangles"] = a.ntriangles or MESH_TRIANGLE_COUNT
     out["start_from"] = os.path.basename(a.start_from) if a.start_from else ""
@@ -437,6 +475,7 @@ def mode_fit(a) -> int:
                    l3_share_fit=x / (1.0 + x))
     if a.spot:
         out["spot_start"] = [a.spot_long, a.spot_radius, a.spot_relteff]
+        out["spot_colat"] = a.spot_colat
     if not contact:
         out["r1_over_lobe"] = r1 / snap["lobe1"]
         out["r2_over_lobe"] = r2 / snap["lobe2"]
@@ -471,7 +510,9 @@ def mode_collect(a) -> int:
             "r1_over_lobe", "r2_over_lobe", "u_fit", "beta_fit", "beta1", "l3_fit", "spot_long", "spot_radius",
             "spot_relteff", "nfev", "wall_s", "T1", "albedo1", "gd_primary_teff",
             # appended in Entry 147 (readers key by name, so earlier columns keep their place)
-            "fix_incl", "ntriangles", "lc_csv", "start_from", "maxfev", "n_failed", "l3_k", "l3_share_fit"]
+            "fix_incl", "ntriangles", "lc_csv", "start_from", "maxfev", "n_failed", "l3_k", "l3_share_fit",
+            # appended in Entry 174
+            "fix_f", "spot_hot", "atm", "atm_ld"]
     # Entry 147: a labelled collect writes its own file and never replaces the full
     # table (Entry 117: "collect --label X" used to overwrite model_tests.csv with label
     # X only, and audit_error_budget.py reads that table). Only --label "" rebuilds it.
@@ -498,11 +539,15 @@ def main() -> int:
     p.add_argument("--q", type=float, default=0.5)
     p.add_argument("--free-q", action="store_true")
     p.add_argument("--t2", type=float, default=None)
+    p.add_argument("--t1", type=float, default=None,
+                   help="diagnostic: primary temperature instead of the bundle's (Gaia anchor test, Entry 178)")
     p.add_argument("--incl", type=float, default=80.0)
     p.add_argument("--fix-incl", action="store_true", help="hold the inclination at --incl")
     p.add_argument("--lc-csv", default=None, help="binned light curve (phase, flux, sigma) instead of Stage 04's")
     p.add_argument("--ntriangles", type=int, default=0, help="mesh size (default 2000)")
     p.add_argument("--f", type=float, default=0.3)
+    p.add_argument("--fix-f", action="store_true",
+                   help="contact: hold the fill-out at --f (one point of a fill-out profile)")
     p.add_argument("--r1", type=float, default=0.30, help="start r1/a")
     p.add_argument("--r2", type=float, default=0.25, help="start r2/a")
     p.add_argument("--ld", choices=["legacy", "table", "quad", "free"], default="legacy",
@@ -543,8 +588,16 @@ def main() -> int:
                    help="spot start longitude (deg, the star's own frame; default 90, "
                         "or the --start-from fit's spot)")
     p.add_argument("--spot-radius", type=float, default=None, help="spot start radius (deg; default 20)")
-    p.add_argument("--spot-relteff", type=float, default=None, help="spot start relteff (default 0.9, max 0.97)")
+    p.add_argument("--spot-relteff", type=float, default=None,
+                   help="spot start relteff (default 0.9, max 0.97; with --spot-hot default 1.15, min 1.03)")
+    p.add_argument("--spot-colat", type=float, default=90.0,
+                   help="spot colatitude (deg; held fixed, default 90 = equatorial)")
+    p.add_argument("--spot-hot", action="store_true",
+                   help="fit a hot spot: relteff bounded to 1.0-1.6 instead of 0.6-1.0")
     p.add_argument("--maxfev", type=int, default=160)
+    p.add_argument("--eval-only", action="store_true",
+                   help="compute one model at the start point (with --start-from: that fit's best point) and "
+                        "record it; no fit. For the finer-mesh check of the fit rule (Entry 183)")
     p.add_argument("--label", default="test")
     p.add_argument("--tag", default="a", help="distinguishes fits with different starts")
     p.add_argument("--check", action="store_true")

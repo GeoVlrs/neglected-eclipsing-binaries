@@ -78,6 +78,26 @@ LITERATURE_T1 = {
     "II UMa":   (6550, "Rucinski et al. 2002 (DDO VI): F5III spectral type, on the dwarf scale (F5); "
                        "the spectrum includes a third star, L3/(L1+L2) 0.17 [R full text]",
                  "2002AJ....124.1738R", False),
+    "SU Cep":   (12100, "Lu & Scarfe 1992 (PASP 104, 884): mean T_H 12 100 K, assumed from B8 (Wood et al. "
+                        "1980) and refitted to B and V (12 900 K polar); 11 900-13 900 K fit equally well "
+                        "(their Table 4) [R full text]",
+                 "1992PASP..104..884L", False),
+}
+
+# Stars whose T1 and sigma_T1 are DECIDED exceptions to the rule (Entries 185-187): the
+# estimate spread does not set sigma_T1 here (SU Cep's would be ~2600 K, from MSC 6898 and
+# GSP-Phot 7175, both excluded by its colours and luminosity). (minus, plus, reason): the
+# asymmetric interval enters the table as sigma_T1_lo / sigma_T1_hi, and sigma_T1 is the
+# larger side for readers that take one number.
+DECIDED_SIGMA_T1 = {
+    "SU Cep": (650.0, 1000.0,
+               "user decision 22 Nov 2026 (Entry 187): T1 11 678 K (Gaia ESP-HS). -650 K: no credible "
+               "estimate lies below ESP-HS; the cool side takes the spread of the two credible estimates "
+               "(ESP-HS 11 678, B8 dwarf scale 12 300: 622 K), reaching ~11 030 K, inside the late-B range "
+               "the luminosity allows. +1000 K: covers B8 and Lu & Scarfe's 12 100 K (their own stated "
+               "+-1000 K), and the likely bias: ESP-HS fits the combined light of a pair with T2/T1 0.83, "
+               "which pulls it below the hotter star, and the dereddened colours point hotter still. "
+               "Defence note: Text/drafts/sucep_T1_sigma_defence_20261122.md"),
 }
 CHANGE_AGREE_K = 300.0
 CHANGE_DIFF_K = 500.0
@@ -328,6 +348,15 @@ def assess(row: dict, colour: dict) -> None:
                     fire = f"{ea[0]}+{eb[0]} agree at {mean:.0f} K ({mean - t1:+.0f} K)"
     row["change_rule"] = fire
     row["estimates"] = "; ".join(f"{e[0]} {e[1]:.0f}" for e in est)
+    decided = DECIDED_SIGMA_T1.get(row["star"])
+    if decided:
+        row["sigma_T1_lo"], row["sigma_T1_hi"] = round(decided[0]), round(decided[1])
+        row["sigma_T1"] = max(row["sigma_T1_lo"], row["sigma_T1_hi"])
+        row["sigma_T1_note"] = decided[2]
+        flags.append(f"sigma_T1_decided_-{row['sigma_T1_lo']}/+{row['sigma_T1_hi']}K")
+    else:
+        row["sigma_T1_lo"] = row["sigma_T1_hi"] = row["sigma_T1"]
+        row["sigma_T1_note"] = ""
     row["flags"] = "; ".join(flags)
 
 
@@ -469,7 +498,8 @@ COLS = ["queue_pos", "star", "status", "routing", "T1_pipeline", "T1_source", "m
         "gspphot_lo", "gspphot_hi", "gspspec", "esphs", "sp_type", "sp_qual", "sp_bibcode",
         "sp_teff", "sp_note", "lamost_teff", "lamost_n", "lamost_range", "lit_T1", "lit_note", "T2_over_T1_fit",
         "gaia_source", "gaia_match", "Gmag", "estimates", "sigma_T1",
-        "change_rule", "flags", "colour_jk_T", "colour_bprp_T", "colour_bprp_range", "map_status"]
+        "change_rule", "flags", "colour_jk_T", "colour_bprp_T", "colour_bprp_range", "map_status",
+        "sigma_T1_lo", "sigma_T1_hi", "sigma_T1_note"]
 
 
 def finish(rows: list) -> int:

@@ -49,7 +49,7 @@ mkdir -p "$DIR"
 for f in data/bundles/bundle_${SAFE}.phoebe data/bundles/bundle_${SAFE}_mcmc.phoebe \
          data/bundles/bundle_${SAFE}_mcmc.phoebe.input_sha data/bundles/bundle_${SAFE}_mcmc.phoebe.nm_start \
          data/bundles/bundle_${SAFE}_mcmc.phoebe.mesh data/bundles/bundle_${SAFE}_mcmc.phoebe.sigma_prescale \
-         data/bundles/bundle_${SAFE}_mcmc.phoebe.l3_k \
+         data/bundles/bundle_${SAFE}_mcmc.phoebe.l3_k data/bundles/bundle_${SAFE}_mcmc.phoebe.attempts \
          data/bundles/bundle_${SAFE}_final.phoebe data/bundles/bundle_${SAFE}.lock \
          data/results/results_${SAFE}.csv data/results/parked_${SAFE}.txt; do
     [ -e "$f" ] && mv "$f" "$DIR/$(basename "$f").prev_${STAMP}"

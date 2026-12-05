@@ -366,6 +366,20 @@ stage fixes q per star.
 - **Adoption** (`adopt`): the published **spectroscopic** q from
   `Targets/contact_q_literature.csv` where there is one, on the better of the two
   branches q and 1/q; otherwise the q-search minimum.
+- **Two spectroscopic values (decision 7, R1; Entry 183).** A star that has not run yet takes
+  the best data: broadening functions over cross-correlation or line centroids, then phase
+  coverage, number of spectra, resolution. A finished star keeps its q. In both cases `q_err`
+  is widened to cover the other value, so the q term covers it. Where fits at a range end exist
+  (`Audits/q_direct_terms.csv`), they replace the q-search scan at that end
+  (`audit_q_systematics.py`, column `q_term_src`); the scan's single fits hop between fill-out
+  families and gave the wrong size and sign for FP Boo and Y Sex (Entries 179-180).
+- **Photometric q ranges keep both ends (option (a); user decisions 23, 26 and 27 Nov, reaffirmed 30 Nov).**
+  The light curve's own fit is not used to drop or move an end of a photometric q range, even where the end
+  fit is very poor. A truncation
+  rule was tested on 29-30 Nov and rejected (Entries 223-225). The version based only on the eclipse-core
+  misfit rejected BO CVn's spectroscopic q. The version also
+  requiring a total-eclipse model needed ad hoc fixes (one-bin flat bottoms; DF Hya, whose own solution is
+  total). The tool `Runs/tools/q_end_check.py` remains as a diagnostic. **S1+ rule (adopted 5 Dec; Entries 234-240; study `Runs/tools/q_rule_study.py`).** The range is kept (option (a)); the q term is the envelope of the BEST settled no-spot fit at each sampled q, range ends and interior points, against the no-spot reference: interior rows in `Audits/q_direct_terms.csv` join the side of the adopted q they lie on, and each side keeps, per quantity, the signed shift of largest size (a dropped opposite-sign shift is printed). Co-best solutions within the settle tolerance count; a row flagged `i_at_bound` makes the term boundary-limited (q_term_src says so). Interior direct fits are needed only where the q-search shows a wall (end penalty >= x2) or the end fit changes fill-out family. Alternative solutions and the q response under the spot model (Entry 238) are reported in the thesis, not in the budget. Wording: q terms are conditional sensitivities of the parameters to an imposed q, not confidence intervals; the partial-eclipse range is an empirically calibrated nominal 68 % range (leave-one-out coverage 12/17; bootstrap F 1.48-2.54 at 16-84 %).
 - **How far to trust it.** Against 22 spectroscopic values the q-search minimum
   was within about 15 % for 13 stars and well off for 9. A finer mesh does not
   change that (Entry 94). Every q taken from the q-search is therefore marked
@@ -622,8 +636,14 @@ Analytic Roche equipotentials, Lagrange points and critical surfaces for q = 0.5
 `run_05_autorestart.sh` runs 05 under `mpirun` and:
 - appends to the log after a marker line
   (`########## <label> — <date> ##########`);
-- **restarts automatically** if 05 dies (up to `MAX_RESTARTS`, default 3; queue A
-  uses 10), e.g. PHOEBE's occasional segfault (§11);
+- **restarts automatically** if 05 dies, e.g. PHOEBE's occasional segfault (§11).
+  Since 27 Nov 2026 (Pipeline_Log Entries 206 and 209) a crash counts against its
+  **point**, the star and its last checkpoint read from the log, not against the
+  queue. A crash after progress (a new checkpoint or a new star) just restarts.
+  `MAX_RESTARTS` restarts in a row at one point (the 4th crash there) **park that
+  star** (`data/results/parked_<star>.txt`, reason `crash_loop`, checkpoint kept)
+  and the queue goes on with the next star. A loop before any star has started
+  cannot be parked: the wrapper stops. `MAX_TOTAL_RESTARTS` caps one launch;
 - runs 05 as `python3 -u -m mpi4py`, so a crash on any process ends the job at
   once instead of leaving the others waiting;
 - has a **watchdog**: if the log has not changed for `WATCHDOG_S` seconds (4 h),
@@ -638,7 +658,9 @@ bash run_05_autorestart.sh Targets/<catalogue>.csv Runs/<name>.log "<label>"
 | Variable | Default | Meaning |
 |---|---|---|
 | `NPROCS` | 8 | MPI processes per queue (§6.9). |
-| `MAX_RESTARTS` | 3 | Automatic restarts before giving up. |
+| `MAX_RESTARTS` | 3 | Restarts in a row at one crash point (no progress between) before that star is parked. |
+| `MAX_TOTAL_RESTARTS` | 20 | Restarts in one launch before the wrapper gives up (a backstop). |
+| `PARK_DIR`, `BUNDLE_DIR` | `data/results`, `data/bundles` | Where a `crash_loop` park is written and the bundle sha read; change only in tests. |
 | `PAUSE_S` | 60 | Wait before a restart (Ctrl-C cancels). |
 | `WATCHDOG_S` | 14400 | Seconds without log output before the run is killed as hung; 0 turns it off. |
 | `ALLOW_CONCURRENT` | 0 | Set to 1 to start a **second** queue while another runs (§6.5). |
@@ -683,8 +705,9 @@ pgrep -fa "05Optimization.py" | wc -l                # must print 0
 bash run_05_autorestart.sh Targets/<catalogue>.csv Runs/<name>.log "<label>"
 ```
 
-If the wrapper itself gave up after `MAX_RESTARTS` crashes, its log ends with
-`restart limit (3) reached`. Run the same command again.
+If the wrapper itself gave up, its log ends with `restart limit for this launch
+(20) reached` or `… without progress and nothing to park; giving up`. Read the
+crashes above that line, then run the same command again.
 
 ### 6.4 Surviving a closed window: `tmux`
 
@@ -1005,6 +1028,29 @@ All audits run from `Code/` and write their CSV next to themselves in `Audits/`.
   python3 Audits/audit_model_tests.py fit --star "RZ Dra" --geometry sd2 --free-q --label test --maxfev 400
   python3 Audits/audit_model_tests.py collect --label ""
   ```
+  Options added later: `--t1 T` (primary temperature for the Gaia-anchor test; with `--start-from`
+  T2 starts at that fit's T2/T1; Entry 178) and `--eval-only` (one model at the start point, no fit;
+  with `--start-from` that fit's best point, e.g. at another mesh; Entry 183).
+- **Settled, not "converged" (fit rule of 20 Nov 2026, Entry 183).** Nelder-Mead's own flag
+  (`converged`) only says the simplex collapsed to a χ² spread of 0.01, far below the mesh noise;
+  restarts of "converged" fits moved i by up to 0.51°. A fit is judged by a **restart** (a continuation
+  with `--start-from`, which starts a fresh simplex at its best point):
+  - `settled`: χ² changed by ≤ max(1, χ²r) × max(1, mesh noise), and i, T2, f, q each by ≤ max(0.25 ×
+    chain σ, floor 0.1° / 10 K / 0.005 / 1 %);
+  - `settled-boundary`: settled, with > 20 % of models rejected or a radius/parameter at its lobe or bound;
+  - `improving`: χ² still falls beyond tolerance; `unsettled`: parameters move without a better χ²;
+  - `unverified`: no restart yet.
+
+  `python Runs/tools/settle.py [--star S]` classifies every chain → `Audits/fit_status.csv`.
+  `python3 Runs/tools/run_until_settled.py <jobs.json> <outdir> [--list]` restarts fits in chunks of 400
+  models until settled (ceiling 2400), load-gated; jobs marked `"eval": true` compute one model
+  (`--eval-only`). The spot-term rule built on this is item 1b above `SPOT` in `audit_error_budget.py`.
+  **Restarts continue the fit (Entry 229).** A restart takes every start value from the fit it continues
+  (`--start-from`). run_until_settled.py therefore drops start-only options from a job's arguments
+  (`--incl --t2 --f --r1 --r2 --spot-long --spot-radius --spot-relteff --l3-start-share`; `--f` stays with
+  `--fix-f`) and logs `[restart] ... start values dropped`. audit_model_tests.py starts free third light at the
+  previous fit's `l3_fit`. Before 2 Dec 2026, a script that passed `--spot-long` reset every restart's spot
+  (TY Men and TV Mus cool-spot fits of 30 Nov), and free third light restarted at its start share each round.
 - **`audit_mesh_noise.py`** measures the model's numerical noise for a star (the
   same measurement as stage 05's mesh gate): `probe --star S --kind contact
   [--ntriangles N]`, then `collect` → `Audits/mesh_noise.csv`. 23 models per
@@ -1049,7 +1095,7 @@ model_tests, oconnell, q_systematics, l3_scaling, colour_teff → t1_anchor, err
 | `audit_colour_teff.py` | Colour temperatures for the T₁ check: Gaia BP−RP dereddened with the Bayestar19 3D dust map (Green et al. 2019; Gaia coefficients of Babusiaux et al. 2018) and 2MASS J−Ks, through the Mamajek dwarf table (`Audits/EEM_dwarf_table.txt`). Reads ONE map pixel per star (about 200 MB of RAM; the `dustmaps` package would load ~12 GB). Map status per star: reliable / nearer_than_reliable / beyond_reliable / no_coverage (south of −30°). Network: ESA Gaia TAP and IRSA (not CDS); cached in `colour_inputs.csv`, `--cached` reruns offline. **Run before `audit_t1_anchor.py`** | `colour_teff.csv`, `colour_inputs.csv` | `PYTHONPATH=~/dustmaps_pkgs python3 Audits/audit_colour_teff.py [Targets/phaseF_queue.csv] [--cached]` (WSL; ~10 min with the network) |
 | `audit_t1_anchor.py` | Every T₁ against Gaia MSC / GSP-Phot / LAMOST / spectral type / literature and, when `colour_teff.csv` exists, the colour temperatures (J−Ks counts as non-Gaia; BP−RP counts as Gaia; both only for contact stars without third light in production, because a colour is that of the combined light); ESP-HS only where the star is hot by other evidence (another estimate, or an uncorrected colour, ≥ 7500 K); σ_T1; the change rule (Entry 126). Uses astroquery (network); `--offline` rebuilds from the existing table without the network (catalogue values kept; T₁, status, literature and colours refreshed) | `t1_anchor.csv` | `python3 Audits/audit_t1_anchor.py [Targets/phaseF_queue.csv]` (minutes) or `--offline` (seconds) |
 | `audit_error_floor.py` | Share of the bins where the 0.003 floor dominates the error | `error_floor.csv` | `python Audits/audit_error_floor.py Targets/phaseF_queue.csv` |
-| `audit_error_budget.py` | Per finished star: statistical error, β (correlated residuals), T₁ term (with the ramp, `_lo/_hi`), gravity-darkening term, q term, spot term (a minimum, two-sided q; Entries 146–147; a star listed in `Audits/spot_terms.csv` uses its own spotted-fit shifts instead, Entry 162; that table is local), LD shift, third-light share; r₂ of semi-detached stars from the q posterior. `ACCEPT_STALLED` names the one stalled fit allowed in the gravity-darkening slope (RZ Dra, Entry 139) | `error_budget.csv` | `python3 Audits/audit_error_budget.py <finished stars.csv>` (WSL; about a minute per star) |
+| `audit_error_budget.py` | Per finished star: statistical error, β (correlated residuals), T₁ term (with the ramp, `_lo/_hi`), gravity-darkening term, q term, spot term (a minimum, two-sided q; Entries 146–147; a star listed in `Audits/spot_terms.csv` uses its own spotted-fit shifts instead, Entry 162; that table is local), LD shift, third-light share; r₂ of semi-detached stars from the q posterior. `ACCEPT_STALLED` names the one stalled fit allowed in the gravity-darkening slope (RZ Dra, Entry 139) . Incremental (Entry 175): only new stars and stars with a changed input are recomputed, the other rows are kept; `error_budget_inputs.json` records what each row came from | `error_budget.csv`, `error_budget_inputs.json` | `python3 Audits/audit_error_budget.py` (WSL; about a minute per recomputed star; `--check` to preview, `--star "X"` or `--all` to force) |
 | `audit_test_registry.py` | Test registry: fits / converged / capped per label, settings that drifted from production, label check; writes the thesis tables | `test_registry_report.md`, `Text/generated/tab_*.tex` | `python Audits/audit_test_registry.py` (seconds; §12) |
 | `audit_q_profile.py` | Semi-detached q profile in two radius basins; home of `configure_like_05` | `q_profile.csv` (jobs folder) | `python3 Audits/audit_q_profile.py job …` / `collect` (**heavy**) |
 | `audit_contact_profile.py` | The same for the contact model | jobs folder | `python3 Audits/audit_contact_profile.py --star … --bundle … --q …` (**heavy**) |
@@ -1063,6 +1109,21 @@ model_tests, oconnell, q_systematics, l3_scaling, colour_teff → t1_anchor, err
 - **Residual wave** A_res: rms of a 4th-order Fourier fit to the 151 binned residuals of the production fit (% of the flux; constant term not counted; first computed for the 8 finished stars by `Runs/spot_rule/residual_wave.py`). Trigger for a spot term: |O'Connell| ≥ 1 % **or** A_res ≥ 0.3 % (the 0.003 error floor). Each triggered finished star is proposed for spot fits (ask).
 - Own converged fits → own shifts (`Audits/spot_terms.csv`). Other triggered stars: ±k·A_res per quantity (k = 90th percentile of |shift|/A_res in its group: contact + semi-detached, or detached), **only if** the group has ≥ 8 converged fits and a one-sided Spearman test gives p < 0.05; otherwise the flat term (largest |shift| below 10 fits, 90th percentile from 10).
 - Recomputed **once**, in the January audit pass after the production freeze. Interim: i −0.9…+1.0°, q −4…+3 %, f −0.001…+0.008, T₂ ≤ 81 K (≤ 120 K detached), trigger |O'Connell| ≥ 1 % only (A_res not computed yet).
+
+**Limb-darkening term (LD-TERM RULE, fixed 24 Nov 2026, Entry 198; full text above `LD_TERMS_CSV` in `audit_error_budget.py`).** Part of every star's assessment, after its spot fits. Production keeps linear LD 0.6 (better or equal for 10 of 14 stars, Entry 196); the term measures what the law choice does to each star.
+
+- Pair: linear 0.6 against quadratic LD (Claret 2017 by Teff) at production settings, both run to **settled** (fit rule 1b). Start: the star's own settled spot fit if it carries an own spot term (that fit is the linear member; an unsettled one is restarted to settled first), else the production solution for both.
+- Term: the quadratic fit's shift, a range from zero (option 2, Entry 197): i, T₂, f (contact), q % (non-contact, free q), in `Audits/ld_terms.csv`. Stars without a row keep the sample-wide i +0.8…+2.1° until measured; every finished star needs a row at the freeze.
+- Atmosphere (ck2004, `Runs/atm_test/ATMOSPHERE_PLAN.md`): evidence for the blackbody assumption; its intensity-only shift becomes a term only if a star exceeds 0.2° in i or 30 K in T₂.
+
+```
+python Runs/tools/ld_pair.py build "Star A" "Star B" --list        # job file in Runs/ld_pair/ (prints the fits)
+python3 Runs/tools/ld_pair.py run Runs/ld_pair/jobs_<date>.json    # WSL; ask first (size and time); label LDP
+python Runs/tools/settle.py                                         # refresh Audits/fit_status.csv
+python Runs/tools/ld_pair.py collect Runs/ld_pair/jobs_<date>.json [--write]   # dry run first; --write backs up
+python3 Audits/audit_error_budget.py                                # only the changed stars recompute
+```
+`collect` refuses a pair whose chains are not settled (it prints NOT READY). `Runs/ld_pair/legacy_pairs.json` describes the 14 stars measured before the tool (LDH, GKZ); `collect` on it reproduces their rows.
 
 ---
 
@@ -1081,6 +1142,30 @@ Every script records itself in `Runs/run_stats/` (via `runstats.py`):
 A results file's `run_id` and `code_sha` join to `runs.csv`, which answers "which
 code and settings produced this number". If a script's columns change, a new
 `<script>_stars_v2.csv` is started rather than corrupting the old file.
+
+### 8.1 Predicting the runtime of 05
+
+`predict_runtime.py` (run from `Code/`; reads only these records) gives the time of each star as
+**s/step × steps**. The seconds per step are set by the mesh, exposure smearing (cadence ≥ 300 s),
+morphology, the machine and a second queue. The steps (1500–6000, set by the convergence gate) cannot be
+predicted per star, so they come as the class's median and 84th percentile, with the ceiling as the bound.
+
+| Command | When | What |
+|---|---|---|
+| `python3 predict_runtime.py calibrate` | once per machine (WSL/Linux, PHOEBE) | times forward models at 2000/3000/4000 triangles; a new machine's predictions are scaled by it |
+| `python predict_runtime.py fit` | when finished stars exist | refits the factors from `05Optimization_chunks.csv` → `Runs/run_stats/runtime_model.json` |
+| `python predict_runtime.py backtest` | after `fit` | leave-one-star-out check |
+| `python predict_runtime.py pre [catalogue]` | after 04, before 05 | every star without a result; mesh unknown → probability per class |
+| `python predict_runtime.py live` | while queues run | reads the queue logs: mesh-gate line and `[eta]` s/step fix the running stars |
+
+Fit of 29 Nov 2026 (27 stars): 11.8 s/step for a contact star at 2000 triangles on one queue; 3000 triangles
+×2.0, 4000 ×3.3; smearing ×4.1; non-contact ×2.4; second queue ×1.3. Leave-one-out: s/step ×1.15 with
+the mesh known, ×1.53 without; 25/27 stars within the 84th-percentile time, 27/27 within the bound.
+**The mesh is the main unknown before production** (10 of 27 stars raised). The gate decides it only after
+the Nelder–Mead stage, so `live` sharpens a star's estimate about an hour after it starts. Without history
+(a new project) the shipped defaults inside the script are used; run `calibrate` first.
+
+No cheaper test predicts the mesh. Back-test of 29 Nov 2026 (`Runs/tools/mesh_probe_backtest.py`, `Runs/run_stats/mesh_probe_backtest.csv`): 05's mesh probe on the 04 bundle at its starting values, 19 contact stars. The gate's own scaled test never fired. The raw noise reached at best 13/19 (68 %), because raised stars (4.0-21.9) overlap kept ones (1.6-32.5). The gate depends on the fitted solution, so a pre-production probe was not adopted.
 
 ---
 
@@ -1186,6 +1271,7 @@ rest.
 | `[skip] <star> is being fitted by another queue (host:pid)` | Normal with two queues. If no other queue runs, the lock is stale and is taken over on the next pass. |
 | `Segmentation fault` inside `solve_radiosity_equation_Horvat_nbody` | A rare crash in PHOEBE's reflection solver (non-contact stars), seen near the Roche lobe. The wrapper restarts from the last checkpoint. A crash that repeats at the same point before a first checkpoint (V878 Her) parks the star as `setup_crash_loop` after two tries. For RZ Dra, Wilson irradiation gives the same fit (χ² 92.8 vs 92.9), so Wilson is the fallback if these crashes become frequent (a 05 change). |
 | The log stops growing, `[autorestart] … exited with code 124` | The watchdog found no output for `WATCHDOG_S` and killed a hung run; it restarts like a crash. |
+| `[autorestart] … <star> parked (crash_loop: 4 crashes at <step> without progress …)` | The wrapper parked a star that crashed four times in a row at the same point; the queue went on. Read the log around the crashes; a perturbed start or another mesh may pass the point. Un-park with `IGNORE_PARK="<star>"` or by deleting `data/results/parked_<star>.txt`; the star resumes from its checkpoint. |
 | `[parked] … setup_crash_loop` | The run died twice before this star's first checkpoint. See the crash in the log; delete `bundle_<star>_mcmc.phoebe.attempts` to try again. |
 | A burst of `target_volume … slightly over critical value, likely due to numerics` | Semi-detached stars: rounding puts the lobe-filling volume ~1e-16 over the limit and PHOEBE clamps it. Harmless; shown once per process, then suppressed. |
 | Many `secondary is overflowing at periastron` / `lnprobability=-inf` | Proposals beyond the Roche lobe are rejected. A few are normal near the lobe. If they dominate a **detached** star, the star wants to be semi-detached; the chunk check parks it (§6.11). |
